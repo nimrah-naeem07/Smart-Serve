@@ -1,0 +1,226 @@
+/* Smart Serve order tracking page */
+.tracking-page{min-height:100vh;background:radial-gradient(ellipse at 90% 12%,#ffe7d4 0,transparent 31%),var(--bg)}
+.tracking-wrap{width:min(820px,calc(100% - 36px));margin:42px auto 90px;min-height:62vh}
+.tracking-wrap>.back-link{display:inline-block;margin-bottom:35px}
+.tracking-intro{text-align:center;max-width:600px;margin:0 auto 30px}.tracking-intro .eyebrow{justify-content:center}
+.tracking-intro h1{font:800 clamp(39px,6vw,58px)/1.1 'Manrope',sans-serif;letter-spacing:-2.7px;margin:17px 0 12px}
+.tracking-intro>p{font-size:13px;line-height:1.8;color:#77736c;max-width:490px;margin:0 auto}
+.tracking-search-card{background:#fff;border:1px solid var(--line);border-radius:20px;padding:23px;box-shadow:0 16px 45px #17171708}
+.tracking-form{display:grid;grid-template-columns:1fr 1fr auto;align-items:end;gap:13px}.tracking-form label{display:grid;gap:7px;font-size:10px;font-weight:800;color:#5e5a54}
+.tracking-form input{min-width:0;width:100%;padding:13px 12px;border:1px solid #e3dfd8;background:#fff;border-radius:10px;font-size:11px;color:var(--ink)}.tracking-submit{padding:13px 16px;white-space:nowrap}
+.tracking-search-card .alert{margin-bottom:0}.tracking-result{background:#fff;border:1px solid var(--line);border-radius:22px;padding:27px;margin-top:22px;box-shadow:0 16px 45px #17171708;animation:trackingRise .45s ease both}
+.tracking-result-head{display:flex;align-items:start;justify-content:space-between;gap:15px;padding-bottom:23px;border-bottom:1px solid var(--line)}.tracking-result-head h2{font:800 24px 'Manrope',sans-serif;letter-spacing:-1px;margin:7px 0 3px}.tracking-result-head p{font-size:10px;color:#8b867d;margin:0}.tracking-result-head>.status-pill{margin-top:6px;font-size:10px}
+.tracking-progress{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:9px;padding:25px 0}.progress-step{position:relative;display:flex;flex-direction:column;align-items:center;text-align:center;gap:9px;min-width:0}
+.progress-step:not(:last-child):after{content:"";position:absolute;top:17px;left:calc(50% + 22px);width:calc(100% - 35px);height:2px;background:#e9e6df}.progress-step.done:not(:last-child):after{background:#f5b17e}
+.progress-icon{height:35px;width:35px;display:grid;place-items:center;border-radius:50%;background:#f0eee9;color:#8b867d;font-size:12px;font-weight:800;position:relative;z-index:1}.progress-step.done .progress-icon{background:#fff0e5;color:#e96d18}.progress-step.current .progress-icon{background:var(--orange);color:#fff;box-shadow:0 0 0 5px #f477211c}
+.progress-step strong,.progress-step small{display:block}.progress-step strong{font-size:10px}.progress-step small{font-size:9px;line-height:1.5;color:#8b867d;margin-top:3px}
+.tracking-details{display:grid;grid-template-columns:.9fr 1.1fr;gap:13px}.tracking-token{background:#191919;color:#fff;border-radius:15px;padding:19px;display:flex;flex-direction:column;justify-content:center}.tracking-token small{font-size:8px;letter-spacing:2px;color:#b7b3ac}.tracking-token strong{font:800 29px 'Manrope',sans-serif;letter-spacing:3px;color:var(--orange);margin:6px 0}.tracking-token span{font-size:9px;line-height:1.6;color:#d0ccc5}
+.tracking-meta{border:1px solid var(--line);border-radius:15px;padding:7px 15px;display:grid;grid-template-columns:1fr 1fr;gap:5px 12px}.tracking-meta>div{padding:8px 0}.tracking-meta span,.tracking-meta strong{display:block}.tracking-meta span{font-size:9px;color:#8b867d;margin-bottom:4px}.tracking-meta strong{font-size:10px;overflow-wrap:anywhere}
+.tracking-items{margin-top:23px}.tracking-items h3{font:800 13px 'Manrope',sans-serif;margin:0 0 9px}.tracking-item{display:flex;justify-content:space-between;gap:12px;border-top:1px solid #f0eee9;padding:11px 0;font-size:10px}.tracking-item small{color:#8b867d}.tracking-item strong{white-space:nowrap}
+.tracking-refresh-note{background:#f8f6f2;border-radius:10px;padding:12px;font-size:10px;line-height:1.7;color:#77736c;margin:15px 0 0}.tracking-cancelled{background:#fdecec;color:#9b3030;border-radius:12px;padding:17px;margin:22px 0}.tracking-cancelled strong{font-size:12px}.tracking-cancelled p{font-size:11px;margin:5px 0 0}
+.tracking-hint{display:flex;gap:13px;align-items:start;background:#fff8f1;border:1px solid #f5dfce;border-radius:15px;padding:17px;margin-top:18px}.tracking-hint>span{color:var(--orange);font-size:20px}.tracking-hint strong{font-size:11px}.tracking-hint p{font-size:10px;line-height:1.8;color:#77736c;margin:5px 0 0}.tracking-nav{max-height:none;padding:0;overflow:visible;border:0}
+.site-header {
+    position: relative; /* Yeh lazmi hai taake mobile menu bilkul header ke neechay khul sakay */
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    padding: 15px 30px;
+    background: #ffffff;
+    border-bottom: 1px solid #edf2f7;
+}
+
+/* Mobile Menu Toggle Button Default par chhupa ho aur sirf mobile screen par dikhe */
+.menu-toggle {
+    display: none;
+    background: none;
+    border: none;
+    font-size: 24px;
+    cursor: pointer;
+}
+
+@media screen and (max-width: 768px) {
+    .menu-toggle {
+        display: block;
+    }
+
+    .nav-links {
+        display: none; /* Default state mobile par hidden hogi */
+        width: 100%;
+        position: absolute;
+        top: 100%;
+        left: 0;
+        background: #ffffff;
+        flex-direction: column;
+        padding: 20px;
+        box-shadow: 0 10px 25px rgba(0,0,0,0.1);
+        border-bottom: 2px solid var(--primary);
+        box-sizing: border-box;
+        z-index: 1000;
+        gap: 12px;
+    }
+
+    /* Jab JavaScript class 'active' add kare gi toh yeh show ho jaye ga */
+    .nav-links.active {
+        display: flex !important;
+    }
+}
+/* Navigation Links Hover Effect */
+.nav-links a {
+    transition: color 0.25s ease, transform 0.25s ease;
+}
+
+/* Force hover color to orange, overriding inline base styles */
+.nav-links a:not(.btn-primary):hover {
+    color: #ff6b00 !important;
+    transform: translateY(-1px);
+}
+
+/* Keep the primary button text white on hover */
+.nav-links a.btn-primary:hover {
+    color: #ffffff !important;
+    opacity: 0.9;
+}
+@keyframes trackingRise{from{opacity:0;transform:translateY(12px)}to{opacity:1;transform:translateY(0)}}
+@media(max-width:700px){.tracking-wrap{margin-top:28px}.tracking-wrap>.back-link{margin-bottom:25px}.tracking-form{grid-template-columns:1fr}.tracking-submit{width:100%}.tracking-result{padding:19px}.tracking-progress{gap:3px}.progress-step:not(:last-child):after{left:calc(50% + 18px);width:calc(100% - 25px)}.progress-step strong{font-size:9px}.progress-step small{font-size:8px}.progress-icon{width:31px;height:31px}.tracking-details{grid-template-columns:1fr}.tracking-token{padding:17px}.tracking-meta{min-height:100px}.tracking-result-head h2{font-size:21px}.tracking-nav{display:flex;flex-direction:row;gap:12px}.tracking-nav>a{padding:9px 10px;font-size:10px}.tracking-nav .nav-admin{margin:0}}
+@media(max-width:420px){.tracking-intro h1{font-size:39px}.tracking-result-head{flex-direction:column}.tracking-progress{grid-template-columns:repeat(2,minmax(0,1fr));gap:18px 8px}.progress-step:not(:last-child):after{display:none}.tracking-token strong{font-size:26px}.tracking-meta{padding:7px 11px}}
+/* Custom Cancel Confirmation Modal */
+.track-modal-overlay {
+    position: fixed;
+    inset: 0;
+    background: rgba(16, 16, 16, 0.65);
+    backdrop-filter: blur(6px);
+    display: none;
+    place-items: center;
+    z-index: 2000;
+    padding: 20px;
+}
+.track-modal-overlay.show {
+    display: grid;
+}
+.track-modal-box {
+    background: #ffffff;
+    border-radius: 24px;
+    max-width: 400px;
+    width: 100%;
+    padding: 34px 28px;
+    text-align: center;
+    box-shadow: 0 24px 60px rgba(0, 0, 0, 0.25);
+    animation: modalPopIn 0.25s ease;
+}
+@keyframes modalPopIn {
+    from { opacity: 0; transform: translateY(14px) scale(0.97); }
+    to { opacity: 1; transform: translateY(0) scale(1); }
+}
+.track-modal-icon {
+    width: 58px;
+    height: 58px;
+    border-radius: 18px;
+    margin: 0 auto 16px;
+    display: grid;
+    place-items: center;
+    font-size: 26px;
+    background: #fef2f2;
+    color: #dc2626;
+}
+.track-modal-box h3 {
+    font: 800 21px 'Manrope', sans-serif;
+    margin: 0 0 8px;
+    color: #171717;
+}
+.track-modal-box p {
+    font-size: 13.5px;
+    color: #666;
+    line-height: 1.6;
+    margin: 0 0 24px;
+}
+.track-modal-actions {
+    display: flex;
+    gap: 12px;
+    justify-content: center;
+}
+.btn-modal-no {
+    flex: 1;
+    padding: 12px 18px;
+    border-radius: 12px;
+    border: 1px solid #dcd8d0;
+    background: #fff;
+    font-size: 13px;
+    font-weight: 800;
+    cursor: pointer;
+    color: #333;
+    transition: background 0.2s;
+}
+.btn-modal-no:hover {
+    background: #f5f3ef;
+}
+.btn-modal-yes {
+    flex: 1;
+    padding: 12px 18px;
+    border-radius: 12px;
+    border: none;
+    background: #ff6b00;
+    color: #fff;
+    font-size: 13px;
+    font-weight: 800;
+    cursor: pointer;
+    box-shadow: #ff6b00 0px 4px 12px -2px;
+    transition: background 0.2s;
+}
+.btn-modal-yes:hover {
+    background: #e65a00;
+}
+
+/* Navigation Links Hover Effect */
+.nav-links a:not(.btn-primary):hover {
+    color: #ff6b00 !important;
+    transform: translateY(-1px);
+    transition: color 0.25s ease, transform 0.25s ease;
+}
+
+/* Keep the primary button text clean and readable on hover */
+.nav-links a.btn-primary:hover {
+    color: #ffffff !important;
+    opacity: 0.9;
+    transform: translateY(-1px);
+    transition: opacity 0.25s ease, transform 0.25s ease;
+}
+        
+.nav-links a[href*="track_order.php"] {
+    color: #ff6b00 !important;
+    font-weight: 700 !important;
+}
+/* Mobile Responsive Header & Hamburger Menu Styles */
+    .menu-toggle { display: none; }
+    @media (max-width: 768px) {
+        .site-header { padding: 14px 20px !important;
+        border-bottom: none !important; /* Remove the border causing the line */
+    box-shadow: none !important; }
+        .nav-links {
+            display: none !important;
+            position: absolute;
+            top: 100%;
+            left: 0;
+            width: 100%;
+            background: #fff8f2;
+            flex-direction: column !important;
+            padding: 20px;
+            box-shadow: 0 10px 20px rgba(0,0,0,0.08);
+            border-bottom: 1px solid rgba(0,0,0,0.05);
+            gap: 16px !important;
+            z-index: 1000;
+        }
+        .nav-links.nav-open { display: flex !important; }
+        .menu-toggle {
+            display: block !important;
+            background: none;
+            border: 0;
+            font-size: 26px;
+            cursor: pointer;
+            color: #171717;
+        }
+        .hero { grid-template-columns: 1fr !important; text-align: center; }
+        .hero-actions { justify-content: center; }
+        .hero-proof { justify-content: center; }
+        .benefits-section { grid-template-columns: 1fr !important; }
+        .footer-container { grid-template-columns: 1fr !important; gap: 30px !important; }
+    }
