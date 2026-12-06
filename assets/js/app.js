@@ -15,8 +15,31 @@ function requireLogin() {
   return true;
 }
 
+// The cart is kept for this tab and this customer, so a refresh does not empty it.
+// Only ids and quantities are saved: names, prices and stock always come from the page.
+const cartKey = `smartServeCart:${window.CUSTOMER_ID || 0}`;
+function saveCart() {
+  try { sessionStorage.setItem(cartKey, JSON.stringify([...cart.values()].map(({id,qty}) => ({id,qty})))); } catch (err) { /* storage is off */ }
+}
+function itemFromButton(button, qty) {
+  return {id: Number(button.dataset.id), name: button.dataset.name, price: Number(button.dataset.price), stock: Number(button.dataset.stock), qty};
+}
+function loadCart() {
+  try {
+    if (window.CLEAR_CART) sessionStorage.removeItem(cartKey);
+    const saved = JSON.parse(sessionStorage.getItem(cartKey)) || [];
+    saved.forEach(line => {
+      const button = [...document.querySelectorAll('button.add-btn')].find(b => Number(b.dataset.id) === line.id);
+      if (!button || button.disabled) return;
+      const qty = Math.min(Math.floor(Number(line.qty)), Number(button.dataset.stock));
+      if (qty > 0) cart.set(line.id, itemFromButton(button, qty));
+    });
+  } catch (err) { /* storage is off or unreadable: start with an empty cart */ }
+}
+
 function renderCart() {
   if (!cartDock || !openCart) return;
+  saveCart();
   const count = [...cart.values()].reduce((sum, item) => sum + item.qty, 0);
   const total = [...cart.values()].reduce((sum, item) => sum + item.qty * item.price, 0);
   cartCount.textContent = count;
@@ -24,7 +47,9 @@ function renderCart() {
   cartSub.textContent = count ? money(total) : 'Nothing added yet';
   openCart.disabled = !count;
   cartDock.classList.toggle('visible', count > 0);
-  document.getElementById('cartTotal').textContent = money(total);
+  const reward = document.querySelector('input[name="use_rewards"]');
+  const discount = reward && reward.checked ? Math.min(Number(reward.dataset.discount), total) : 0;
+  document.getElementById('cartTotal').textContent = money(total - discount);
   document.getElementById('cartJson').value = JSON.stringify([...cart.values()].map(({id,qty}) => ({id,qty})));
   const lines = document.getElementById('cartLines');
   lines.innerHTML = '';
@@ -51,11 +76,13 @@ document.querySelectorAll('button.add-btn').forEach(button => button.addEventLis
   const id = Number(button.dataset.id);
   const existing = cart.get(id);
   if (existing) { if (existing.qty < existing.stock) existing.qty++; }
-  else cart.set(id, {id, name: button.dataset.name, price: Number(button.dataset.price), stock: Number(button.dataset.stock), qty: 1});
+  else cart.set(id, itemFromButton(button, 1));
   button.classList.add('added'); button.innerHTML = 'Added <span>✓</span>';
   setTimeout(() => { button.classList.remove('added'); button.innerHTML = 'Add <span>+</span>'; }, 900);
   renderCart();
 }));
+
+if (window.IS_LOGGED_IN) { loadCart(); renderCart(); }
 
 function closeModal() {
   if (!modal) return;
@@ -108,6 +135,7 @@ const orderForm = document.getElementById('orderForm');
 if (orderForm) {
   const rewardBox = orderForm.querySelector('input[name="use_rewards"]');
   const rewardMsg = document.getElementById('rewardMsg');
+  rewardBox.addEventListener('change', renderCart);
 
   orderForm.addEventListener('submit', async event => {
     rewardMsg.style.display = 'none';
@@ -117,9 +145,8 @@ if (orderForm) {
     }
     if (!rewardBox.checked) return;
     event.preventDefault();
-    const email = (window.CUSTOMER_EMAIL || '').trim();
     try {
-      const res = await fetch('check_points.php?email=' + encodeURIComponent(email));
+      const res = await fetch('check_points.php');
       const data = await res.json();
       if (data.points < 50) {
         rewardMsg.textContent = `You currently have ${data.points} points. You need at least 50 points for a discount.`;

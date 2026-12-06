@@ -7,67 +7,71 @@ $customer_email = trim($_POST['customer_email'] ?? '');
 $order = null;
 $error = '';
 
-// Order Cancellation and Inventory Restore Backend Logic
-if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action']) && $_POST['action'] === 'cancel_order') {
-    $order_id = intval($_POST['order_id']);
-    
-    $stmt_check = $pdo->prepare("SELECT order_status, token_code FROM customer_orders WHERE id = ?");
-    $stmt_check->execute([$order_id]);
-    $current_order = $stmt_check->fetch();
+$customerId = (int)($_SESSION['customer_id'] ?? 0);
 
-    if ($current_order && strtolower(trim($current_order['order_status'])) === 'pending') {
+// Order cancellation and inventory restore: only the logged-in owner can cancel
+if ($_SERVER['REQUEST_METHOD'] === 'POST' && ($_POST['action'] ?? '') === 'cancel_order') {
+    csrf_check();
+    $order_id = (int)($_POST['order_id'] ?? 0);
+    $cancelled = false;
+
+    if ($customerId) {
         try {
             $pdo->beginTransaction();
 
-            $stmt_items = $pdo->prepare("SELECT food_item_id, quantity FROM order_details WHERE order_id = ?");
-            $stmt_items->execute([$order_id]);
-            $items = $stmt_items->fetchAll();
+            // Lock the row so a repeated request cannot restore the stock twice
+            $stmt_check = $pdo->prepare("SELECT order_status, token_code FROM customer_orders WHERE id = ? AND customer_reward_id = ? FOR UPDATE");
+            $stmt_check->execute([$order_id, $customerId]);
+            $current_order = $stmt_check->fetch();
 
-            foreach ($items as $item) {
-                $food_id = $item['food_item_id'];
-                $qty = $item['quantity'];
-
-                $stmt_restore = $pdo->prepare("UPDATE food_items SET stock_qty = stock_qty + ? WHERE id = ?");
-                $stmt_restore->execute([$qty, $food_id]);
+            if ($current_order && $current_order['order_status'] === 'Pending') {
+                $stmt_update = $pdo->prepare("UPDATE customer_orders SET order_status = 'Cancelled' WHERE id = ?");
+                $stmt_update->execute([$order_id]);
+                refund_order($pdo, $order_id, 'Pending');
+                reverse_order_points($pdo, $order_id);
+                restore_order_stock($pdo, $order_id);
+                $cancelled = true;
             }
-
-            $stmt_update = $pdo->prepare("UPDATE customer_orders SET order_status = 'Cancelled' WHERE id = ?");
-            $stmt_update->execute([$order_id]);
-            refund_order($pdo, $order_id, 'Pending');
-
             $pdo->commit();
-        } catch (Exception $e) {
-            $pdo->rollBack();
+        } catch (Throwable $e) {
+            if ($pdo->inTransaction()) $pdo->rollBack();
+            $cancelled = false;
         }
-        
-        $t_code = $current_order['token_code'] ?? $_POST['tracking_code'] ?? '';
-        header("Location: track_order.php?code=" . urlencode($t_code) . "&msg=cancelled");
+    }
+
+    if ($cancelled) {
+        header("Location: track_order.php?code=" . urlencode($current_order['token_code']) . "&msg=cancelled");
         exit();
     }
-}
-
-if ($_SERVER['REQUEST_METHOD'] === 'POST' || !empty($tracking_code)) {
-    if (!empty($tracking_code) && !empty($customer_name) && !empty($customer_email)) {
-        $stmt = $pdo->prepare("SELECT o.*, s.slot_label FROM customer_orders o LEFT JOIN pickup_slots s ON s.id=o.pickup_slot_id WHERE (o.token_code = ? OR o.id = ?) AND LOWER(o.customer_name) LIKE LOWER(?) AND LOWER(o.customer_email) = LOWER(?)");
-        $stmt->execute([$tracking_code, $tracking_code, '%' . $customer_name . '%', $customer_email]);
-        $order = $stmt->fetch();
-
-        if (!$order) {
-            $error = "No matching order found. Please check your Token Code, Name, and Email.";
-        }
-    } elseif (!empty($tracking_code)) {
-        $stmt = $pdo->prepare("SELECT o.*, s.slot_label FROM customer_orders o LEFT JOIN pickup_slots s ON s.id=o.pickup_slot_id WHERE o.token_code = ? OR o.id = ?");
-        $stmt->execute([$tracking_code, $tracking_code]);
-        $order = $stmt->fetch();
-        
-        if (!$order) {
-            $error = "No order found with Token Code: " . htmlspecialchars($tracking_code);
-        }
-    } elseif ($_SERVER['REQUEST_METHOD'] === 'POST') {
-        $error = "Please fill in all fields (Name, Email, and Tracking Code).";
+    $error = 'This order could not be cancelled. Log in with the account that placed it; only pending orders can be cancelled.';
+} elseif ($tracking_code !== '' && $customer_name !== '' && $customer_email !== '' && !login_attempt_allowed($pdo, 'track', $customer_email)) {
+    $error = LOGIN_LOCKED_MESSAGE;
+} elseif ($tracking_code !== '' && $customer_name !== '' && $customer_email !== '') {
+    $stmt = $pdo->prepare("SELECT o.*, s.slot_label FROM customer_orders o LEFT JOIN pickup_slots s ON s.id=o.pickup_slot_id WHERE o.token_code = ? AND LOWER(o.customer_name) = LOWER(?) AND LOWER(o.customer_email) = LOWER(?)");
+    $stmt->execute([$tracking_code, $customer_name, $customer_email]);
+    $order = $stmt->fetch();
+    if (!$order) {
+        $error = "No matching order found. Please check your Token Code, Name, and Email.";
+    } else {
+        clear_login_attempts($pdo, 'track', $customer_email);
     }
+} elseif ($tracking_code !== '' && $customerId) {
+    // Direct links (?code=...) only work for the customer who placed the order
+    $stmt = $pdo->prepare("SELECT o.*, s.slot_label FROM customer_orders o LEFT JOIN pickup_slots s ON s.id=o.pickup_slot_id WHERE o.token_code = ? AND o.customer_reward_id = ?");
+    $stmt->execute([$tracking_code, $customerId]);
+    $order = $stmt->fetch();
+    if (!$order) {
+        $error = "No order with that Token Code was found on your account.";
+    }
+} elseif ($tracking_code !== '' || $_SERVER['REQUEST_METHOD'] === 'POST') {
+    $error = "Please log in, or fill in all fields (Name, Email, and Tracking Code).";
 }
 
+$orderItems = $order ? (order_items($pdo, [(int)$order['id']])[(int)$order['id']] ?? []) : [];
+
+$canCancel = $order && $customerId
+    && (int)$order['customer_reward_id'] === $customerId
+    && $order['order_status'] === 'Pending';
 
 $loggedInName = $_SESSION['customer_name'] ?? $_SESSION['user_name'] ?? '';
 $isLoggedIn = isset($_SESSION['customer_id']);
@@ -94,9 +98,9 @@ $authRedirectUrl = BASE_URL . '/customer_auth.php?redirect=' . urlencode(BASE_UR
   <a class="brand" href="<?= BASE_URL ?>/index.php" style="display: flex !important; align-items: center !important; text-decoration: none !important;">
     <img src="<?= BASE_URL ?>/assets/images/logo.png" alt="Smart Serve Logo" style="height: 60px; width: auto;">
   </a>
-  <link rel="icon" href="logo.png">
+  <link rel="icon" href="<?= BASE_URL ?>/assets/images/logo.png">
   <button class="menu-toggle" id="menuToggle" aria-label="Toggle Menu">☰</button>
-  <nav class="nav-links" id="navLinks" style="display: flex !important; align-items: left !important; gap: 28px !important;">
+  <nav class="nav-links" id="navLinks" style="align-items: left !important; gap: 28px !important;">
    <a href="<?= BASE_URL ?>/index.php" class="nav-item">Home</a>
    <a href="<?= BASE_URL ?>/index.php#menu" class="nav-item" data-target="menu">Menu</a>
     <a href="<?= BASE_URL ?>/order track/track_order.php" class="nav-item">Track Order</a>
@@ -116,14 +120,14 @@ $authRedirectUrl = BASE_URL . '/customer_auth.php?redirect=' . urlencode(BASE_UR
 <div class="main-content-wrapper" style="width: 100%; flex: 1; display: flex; align-items: center; justify-content: center; padding: 40px 20px;">
     <div class="track-container" style="width: 100%; max-width: 640px; background: #ffffff; border-radius: 20px; box-shadow: 0 20px 40px rgba(0,0,0,0.12); overflow: hidden; border: 1px solid rgba(255,107,0,0.08);">
         <div class="track-hero" style="background: linear-gradient(135deg, #1a1a1a 0%, #221711 50%, #1a1a1a 100%); color: #fff; padding: 40px 30px; text-align: center; border-bottom: 3px solid #ff6b00;">
-            <div class="brand-tag" style="background: linear-gradient(135deg, #ff6b00 0%, #ff8e3c 100%); color: #fff; padding: 5px 14px; border-radius: 50px; font-size: 0.75rem; font-weight: 800; text-transform: uppercase; display: inline-block; margin-bottom: 14px;">Smart Serve Live</div>
+            <div class="brand-tag" style="background: linear-gradient(135deg, #b84500 0%, #c74e00 100%); color: #fff; padding: 5px 14px; border-radius: 50px; font-size: 0.75rem; font-weight: 800; text-transform: uppercase; display: inline-block; margin-bottom: 14px;">Smart Serve Live</div>
             <h1 style="margin: 0; font-family: 'Manrope', sans-serif; font-size: 2rem; font-weight: 800;">Track Your Order</h1>
             <p style="color: #a0aec0; font-size: 0.95rem; margin: 8px 0 0 0;">Real-time updates straight from the campus kitchen</p>
         </div>
 
         <div class="track-body-content" style="padding: 35px 30px;">
             <?php if ($error): ?>
-                <div class="error-alert" style="background: #fff5f5; color: #e53e3e; padding: 14px 18px; border-radius: 10px; font-weight: 700; font-size: 0.9rem; border: 1px solid #fed7d7; margin-bottom: 20px; text-align: center;"><?= $error ?></div>
+                <div class="error-alert" style="background: #fff5f5; color: #c22727; padding: 14px 18px; border-radius: 10px; font-weight: 700; font-size: 0.9rem; border: 1px solid #fed7d7; margin-bottom: 20px; text-align: center;"><?= $error ?></div>
             <?php endif; ?>
 
             <form method="POST" action="track_order.php">
@@ -141,7 +145,7 @@ $authRedirectUrl = BASE_URL . '/customer_auth.php?redirect=' . urlencode(BASE_UR
                         <input type="text" name="tracking_code" placeholder="e.g. Enter your code" value="<?= htmlspecialchars($tracking_code) ?>" required style="width: 100%; padding: 14px 16px; background: #fffaf4; border: 2px solid #fbd38d66; border-radius: 12px; font-size: 1rem; box-sizing: border-box;">
                     </div>
                 </div>
-                <button type="submit" class="btn-submit" style="width: 100%; background: linear-gradient(135deg, #ff6b00 0%, #ff8e3c 100%); color: #fff; border: none; padding: 15px; border-radius: 12px; font-weight: 800; font-size: 1rem; cursor: pointer;">Check Live Status</button>
+                <button type="submit" class="btn-submit" style="width: 100%; background: linear-gradient(135deg, #b84500 0%, #c74e00 100%); color: #fff; border: none; padding: 15px; border-radius: 12px; font-weight: 800; font-size: 1rem; cursor: pointer;">Check Live Status</button>
             </form>
 
             <?php if ($order): ?>
@@ -151,13 +155,13 @@ $authRedirectUrl = BASE_URL . '/customer_auth.php?redirect=' . urlencode(BASE_UR
                 $currentStepIndex = array_search($status, $activeSteps);
                 ?>
                 <div class="live-result-card" style="background: #fffaf4; border: 2px solid #fbd38d88; border-radius: 14px; padding: 25px; margin-top: 30px;">
-                    <div class="result-header" style="display: flex; justify-content: space-between; align-items: center; border-bottom: 1px solid #fbd38d55; padding-bottom: 15px; margin-bottom: 20px;">
+                    <div class="result-header" style="display: flex; flex-wrap: wrap; gap: 10px; justify-content: space-between; align-items: center; border-bottom: 1px solid #fbd38d55; padding-bottom: 15px; margin-bottom: 20px;">
                         <div class="token-display">
-                            <span style="font-size: 0.75rem; color: #718096; text-transform: uppercase; font-weight: 700; display: block;">Active Token</span>
-                            <strong style="font-size: 1.4rem; color: #ff6b00; font-weight: 800;"><?= htmlspecialchars($order['token_code']) ?></strong>
+                            <span style="font-size: 0.75rem; color: #5a6779; text-transform: uppercase; font-weight: 700; display: block;">Active Token</span>
+                            <strong style="font-size: 1.4rem; color: #b34200; font-weight: 800;"><?= htmlspecialchars($order['token_code']) ?></strong>
                         </div>
                         <div>
-                            <span style="background: <?= $status === 'Ready' ? '#d4edda' : ($status === 'Cancelled' ? '#f8d7da' : '#fff3cd') ?>; color: <?= $status === 'Ready' ? '#155724' : ($status === 'Cancelled' ? '#721c24' : '#856404') ?>; padding: 6px 14px; border-radius: 50px; font-weight: 800; font-size: 0.8rem; text-transform: uppercase;">
+                            <span style="background: <?= $status === 'Ready' ? '#d4edda' : ($status === 'Cancelled' ? '#f8d7da' : '#fff3cd') ?>; color: <?= $status === 'Ready' ? '#155724' : ($status === 'Cancelled' ? '#721c24' : '#856404') ?>; display: inline-block; white-space: nowrap; padding: 6px 14px; border-radius: 50px; font-weight: 800; font-size: 0.8rem; text-transform: uppercase;">
                                 ● <?= htmlspecialchars($status) ?>
                             </span>
                         </div>
@@ -166,7 +170,7 @@ $authRedirectUrl = BASE_URL . '/customer_auth.php?redirect=' . urlencode(BASE_UR
                     <?php if ($status !== 'Cancelled'): ?>
                         <div class="progress-steps" style="display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; margin: 25px 0;">
                             <?php foreach ($activeSteps as $idx => $stepName): ?>
-                                <div class="step-pill" style="text-align: center; padding: 10px 4px; background: <?= ($currentStepIndex !== false && $idx <= $currentStepIndex) ? '#ff6b00' : '#edf2f7' ?>; color: <?= ($currentStepIndex !== false && $idx <= $currentStepIndex) ? '#fff' : '#a0aec0' ?>; border-radius: 8px; font-size: 0.75rem; font-weight: 700;">
+                                <div class="step-pill" style="text-align: center; padding: 10px 4px; background: <?= ($currentStepIndex !== false && $idx <= $currentStepIndex) ? '#c74e00' : '#edf2f7' ?>; color: <?= ($currentStepIndex !== false && $idx <= $currentStepIndex) ? '#fff' : '#5a6779' ?>; border-radius: 8px; font-size: 0.75rem; font-weight: 700;">
                                     <?= ($idx + 1) ?>. <?= $stepName ?>
                                 </div>
                             <?php endforeach; ?>
@@ -175,36 +179,41 @@ $authRedirectUrl = BASE_URL . '/customer_auth.php?redirect=' . urlencode(BASE_UR
 
                     <div class="details-grid" style="display: grid; grid-template-columns: 1fr 1fr; gap: 12px; background: #ffffff; padding: 15px; border-radius: 10px; font-size: 0.9rem; border: 1px solid #fbd38d55;">
                         <div>
-                            <span style="color: #718096; display: block; font-size: 0.75rem; text-transform: uppercase; font-weight: 700;">Customer</span>
+                            <span style="color: #5a6779; display: block; font-size: 0.75rem; text-transform: uppercase; font-weight: 700;">Customer</span>
                             <strong><?= htmlspecialchars($order['customer_name']) ?></strong>
                         </div>
                         <div>
-                            <span style="color: #718096; display: block; font-size: 0.75rem; text-transform: uppercase; font-weight: 700;">Pickup Slot</span>
+                            <span style="color: #5a6779; display: block; font-size: 0.75rem; text-transform: uppercase; font-weight: 700;">Pickup Slot</span>
                             <strong><?= htmlspecialchars($order['slot_label'] ?? 'Standard') ?></strong>
                         </div>
+                        <div style="grid-column: span 2;">
+                            <span style="color: #5a6779; display: block; font-size: 0.75rem; text-transform: uppercase; font-weight: 700;">Items</span>
+                            <strong><?= e(implode(', ', $orderItems) ?: '—') ?></strong>
+                        </div>
                         <div>
-                            <span style="color: #718096; display: block; font-size: 0.75rem; text-transform: uppercase; font-weight: 700;">Total Bill</span>
+                            <span style="color: #5a6779; display: block; font-size: 0.75rem; text-transform: uppercase; font-weight: 700;">Total Bill</span>
                             <strong>Rs. <?= number_format((float)$order['total_amount'], 0) ?></strong>
                         </div>
                         <div>
-                            <span style="color: #718096; display: block; font-size: 0.75rem; text-transform: uppercase; font-weight: 700;">Payment</span>
+                            <span style="color: #5a6779; display: block; font-size: 0.75rem; text-transform: uppercase; font-weight: 700;">Payment</span>
                             <strong><?= htmlspecialchars($order['payment_status']) ?></strong>
                             <?php if ($order['payment_status'] === 'Refunded'): ?>
-    <br><small style="color:#16a34a;font-weight:700;">Rs. <?= number_format((float)$order['refund_amount'], 0) ?> refunded to your original payment method</small>
+    <br><small style="color:#23723f;font-weight:700;">Rs. <?= number_format((float)$order['refund_amount'], 0) ?> refunded to your original payment method</small>
 <?php endif; ?>
-                            <?php if ($order['payment_method'] === 'Online' && in_array($order['payment_status'], ['Pending','Failed'], true)): ?>
-    <br><a href="<?= BASE_URL ?>/pay_online.php?token=<?= urlencode($order['token_code']) ?>" style="color:#ff6b00;font-weight:700;">Pay / Upload proof ↗</a>
+                            <?php if (DEMO_PAYMENTS && $order['order_status'] !== 'Cancelled' && $order['payment_method'] === 'Online' && in_array($order['payment_status'], ['Pending','Failed'], true)): ?>
+    <br><a href="<?= BASE_URL ?>/pay_online.php?token=<?= urlencode($order['token_code']) ?>" style="color:#b34200;font-weight:700;">Pay now ↗</a>
 <?php endif; ?>
                         </div>
                         <div style="grid-column: span 2; margin-top: 10px;">
-                            <span style="color: #718096; display: block; font-size: 0.75rem; text-transform: uppercase; font-weight: 700;">Order Status</span>
+                            <span style="color: #5a6779; display: block; font-size: 0.75rem; text-transform: uppercase; font-weight: 700;">Order Status</span>
                             <div style="margin-top: 4px;">
                                 <strong><?= htmlspecialchars($order['order_status']) ?></strong>
                             </div>
                             
-                            <?php if (isset($order['order_status']) && strtolower(trim($order['order_status'])) === 'pending'): ?>
+                            <?php if ($canCancel): ?>
                                 <div style="margin-top: 12px;">
                                     <form id="cancelOrderForm" action="track_order.php?code=<?= htmlspecialchars($order['token_code'] ?? $_GET['code'] ?? '') ?>" method="POST">
+                                        <?= csrf_field() ?>
                                         <input type="hidden" name="action" value="cancel_order">
                                         <input type="hidden" name="order_id" value="<?= $order['id'] ?>">
                                         <input type="hidden" name="tracking_code" value="<?= htmlspecialchars($order['token_code'] ?? $_GET['code'] ?? '') ?>">
@@ -218,7 +227,7 @@ $authRedirectUrl = BASE_URL . '/customer_auth.php?redirect=' . urlencode(BASE_UR
             <?php endif; ?>
 
             <div class="back-nav" style="text-align: center; margin-top: 25px;">
-                <a href="<?= BASE_URL ?>/index.php" style="color: #718096; text-decoration: none; font-weight: 700; font-size: 0.9rem;">← Back to Campus Cafe Home</a>
+                <a href="<?= BASE_URL ?>/index.php" style="color: #5a6779; text-decoration: none; font-weight: 700; font-size: 0.9rem;">← Back to Campus Cafe Home</a>
             </div>
         </div>
     </div>
@@ -285,7 +294,7 @@ $authRedirectUrl = BASE_URL . '/customer_auth.php?redirect=' . urlencode(BASE_UR
                 <span class="footer-step-number">03</span>
                 <p>Collect your order on time</p>
             </div>
-            <a href="#menu" class="footer-order-btn">
+            <a href="<?= BASE_URL ?>/index.php#menu" class="footer-order-btn">
                 Order Now <span aria-hidden="true">↗</span>
             </a>
         </div>
@@ -300,7 +309,7 @@ $authRedirectUrl = BASE_URL . '/customer_auth.php?redirect=' . urlencode(BASE_UR
             <span class="footer-tagline-icon" aria-hidden="true">◇</span>
             Designed for smarter campus dining.
         </p>
-        <a href="#home" class="footer-top" aria-label="Back to top">↑</a>
+        <a href="#top" class="footer-top" aria-label="Back to top">↑</a>
     </div>
 </footer>
 

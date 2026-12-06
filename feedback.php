@@ -1,11 +1,21 @@
 <?php
-session_start();
-require_once 'config.php';
+require_once __DIR__ . '/config.php';
 
 // Check if customer is logged in via session
-$isLoggedIn = !empty($_SESSION['customer_id']) || !empty($_SESSION['customer_email']) || !empty($_SESSION['user_id']);
+$customerId = (int)($_SESSION['customer_id'] ?? 0);
+$isLoggedIn = $customerId > 0;
 $loggedInName = $_SESSION['customer_name'] ?? $_SESSION['user_name'] ?? '';
 $loggedInEmail = $_SESSION['customer_email'] ?? $_SESSION['user_email'] ?? '';
+
+// Only completed orders can be reviewed, once each
+function reviewable_orders(PDO $pdo, int $customerId): array {
+    $st = $pdo->prepare("SELECT o.id, o.token_code, o.created_at FROM customer_orders o
+                         WHERE o.customer_reward_id = ? AND o.order_status = 'Completed'
+                           AND NOT EXISTS (SELECT 1 FROM feedback f WHERE f.order_id = o.id)
+                         ORDER BY o.id DESC LIMIT 50");
+    $st->execute([$customerId]);
+    return $st->fetchAll();
+}
 
 $submittedSuccess = false;
 $serverError = '';
@@ -13,23 +23,21 @@ $showLoginPopup = false;
 
 // Handle Feedback Deletion
 if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action']) && $_POST['action'] === 'delete') {
+    csrf_check();
     header('Content-Type: application/json');
     $feedbackId = (int)($_POST['feedback_id'] ?? 0);
 
-    if (!$isLoggedIn || empty($loggedInName)) {
+    if (!$isLoggedIn) {
         echo json_encode(['success' => false, 'error' => 'Unauthorized']);
         exit;
     }
 
     try {
-        // Verify ownership before deleting
-        $checkStmt = $pdo->prepare("SELECT customer_name FROM feedback WHERE id = ?");
-        $checkStmt->execute([$feedbackId]);
-        $reviewOwner = $checkStmt->fetchColumn();
+        // Only the account that wrote the review can delete it
+        $delStmt = $pdo->prepare("DELETE FROM feedback WHERE id = ? AND customer_id = ?");
+        $delStmt->execute([$feedbackId, $customerId]);
 
-        if ($reviewOwner && trim($reviewOwner) === trim($loggedInName)) {
-            $delStmt = $pdo->prepare("DELETE FROM feedback WHERE id = ?");
-            $delStmt->execute([$feedbackId]);
+        if ($delStmt->rowCount() > 0) {
             echo json_encode(['success' => true]);
         } else {
             echo json_encode(['success' => false, 'error' => 'You can only delete your own feedback.']);
@@ -46,71 +54,46 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action']) && $_POST['
 
 // Handle form submission
 if ($_SERVER['REQUEST_METHOD'] === 'POST' && !isset($_POST['action'])) {
-    $submittedEmail = trim($_POST['customer_email'] ?? '');
-    
-    if (!$isLoggedIn || empty($submittedEmail)) {
+    if (!$isLoggedIn) {
         $serverError = 'You must be logged in to submit feedback. Please log in first!';
         $showLoginPopup = true;
     } else {
-        $activeEmail = $loggedInEmail !== '' ? $loggedInEmail : $submittedEmail;
-        $validCustomer = false;
-        try {
-            $checkStmt = $pdo->prepare("SELECT customer_name FROM customer_rewards WHERE email = ? UNION SELECT customer_name FROM customer_orders WHERE customer_email = ? LIMIT 1");
-            $checkStmt->execute([$activeEmail, $activeEmail]);
-            $dbCustomer = $checkStmt->fetch(PDO::FETCH_ASSOC);
-            
-            if ($dbCustomer || ($isLoggedIn && $submittedEmail === $loggedInEmail)) {
-                $validCustomer = true;
-                if (empty($loggedInName) && !empty($dbCustomer['customer_name'])) {
-                    $loggedInName = $dbCustomer['customer_name'];
-                }
-            }
-        } catch (PDOException $e) {
-            if ($isLoggedIn && $submittedEmail === $loggedInEmail) {
-                $validCustomer = true;
-            }
-        }
+        csrf_check();
+        // The name always comes from the account, never from the form
+        $customerName = $loggedInName !== '' ? $loggedInName : 'Verified Student';
+        $category = $_POST['category'] ?? '';
+        $orderId = (int)($_POST['order_id'] ?? 0);
+        $rating = (int)($_POST['rating'] ?? 0);
+        $rawComments = trim($_POST['comments'] ?? '');
 
-        if (!$validCustomer) {
-            $serverError = 'This email does not match your active login session. Please log in!';
-            $showLoginPopup = true;
+        if (!in_array($orderId, array_map('intval', array_column(reviewable_orders($pdo, $customerId), 'id')), true)) {
+            $serverError = 'Please choose a completed order that you have not reviewed yet.';
+        } elseif (!in_array($category, ['Food Quality', 'Order Speed', 'Cleanliness', 'Staff Behavior', 'App Portal'], true)) {
+            $serverError = 'Please choose what your feedback is about.';
+        } elseif ($rating < 1 || $rating > 5) {
+            $serverError = 'Please select a star rating between 1 and 5.';
+        } elseif ($rawComments === '') {
+            $serverError = 'Please enter your detailed feedback.';
         } else {
-            $customerName = trim($_POST['customer_name'] ?? $loggedInName);
-            if ($customerName === '') {
-                $customerName = 'Verified Student';
-            }
-            $category = trim($_POST['category'] ?? 'Food Quality');
-            $tokenCode = trim($_POST['token_code'] ?? '');
-            $rating = (int)($_POST['rating'] ?? 0);
-            $rawComments = trim($_POST['comments'] ?? '');
+            $finalComment = "[$category] " . mb_substr($rawComments, 0, 300);
 
-            if ($rating < 1 || $rating > 5) {
-                $serverError = 'Please select a star rating between 1 and 5.';
-            } elseif ($rawComments === '') {
-                $serverError = 'Please enter your detailed feedback.';
-            } else {
-                $metaParts = ["[$category]"];
-                if ($tokenCode !== '') {
-                    $metaParts[] = "(Token: $tokenCode)";
-                }
-                $finalComment = implode(' ', $metaParts) . ' ' . mb_substr($rawComments, 0, 300);
-
-                try {
-                    $stmt = $pdo->prepare("INSERT INTO feedback (customer_name, rating, comments, likes, dislikes) VALUES (?, ?, ?, 0, 0)");
-                    $stmt->execute([$customerName, $rating, $finalComment]);
-                    $submittedSuccess = true;
-                } catch (PDOException $e) {
-                    $serverError = 'Could not save feedback. Please try again.';
-                }
+            try {
+                $stmt = $pdo->prepare("INSERT INTO feedback (customer_id, order_id, customer_name, rating, comments, likes, dislikes) VALUES (?, ?, ?, ?, ?, 0, 0)");
+                $stmt->execute([$customerId, $orderId, $customerName, $rating, $finalComment]);
+                $submittedSuccess = true;
+            } catch (PDOException $e) {
+                $serverError = 'Could not save feedback. Please try again.';
             }
         }
     }
 }
 
+$reviewableOrders = $isLoggedIn ? reviewable_orders($pdo, $customerId) : [];
+
 // Fetch reviews dynamically from the database
 $reviews = [];
 try {
-   $result = $pdo->query("SELECT id, customer_name, rating, comments, created_at FROM feedback ORDER BY id DESC LIMIT 5");
+   $result = $pdo->query("SELECT id, customer_id, customer_name, rating, comments, created_at FROM feedback ORDER BY id DESC LIMIT 5");
     if ($result) {
         $reviews = $result->fetchAll(PDO::FETCH_ASSOC);
     }
@@ -118,38 +101,6 @@ try {
     // Keep empty if query fails
 }
 
-// Default reviews if the database is empty
-if (empty($reviews)) {
-    $reviews = [
-        [
-            'id' => 1,
-            'rating' => 5,
-            'customer_name' => 'Nimrah Naeem',
-            'comments' => '[Food Quality] Fresh & Delicious!',
-            'likes' => 12,
-            'dislikes' => 1,
-            'created_at' => '2026-11-14 10:30:00'
-        ],
-        [
-            'id' => 2,
-            'rating' => 5,
-            'customer_name' => 'Nimrah Naeem',
-            'comments' => '[Order Speed] Average experience...',
-            'likes' => 8,
-            'dislikes' => 0,
-            'created_at' => '2026-11-12 14:15:00'
-        ],
-        [
-            'id' => 3,
-            'rating' => 4,
-            'customer_name' => 'Alina',
-            'comments' => '[Food Quality] Fresh & Delicious! Super Fast Service!',
-            'likes' => 15,
-            'dislikes' => 2,
-            'created_at' => '2026-11-12 09:00:00'
-        ]
-    ];
-}
 ?>
 <!DOCTYPE html>
 <html lang="en">
@@ -213,7 +164,7 @@ if (empty($reviews)) {
             letter-spacing: -1px;
             margin: 0 0 14px;
         }
-        .fb-hero-content h1 span { color: #ff6b00; }
+        .fb-hero-content h1 span { color: #b34200; }
         .fb-hero-content p { color: #d1d5db; font-size: 15px; line-height: 1.7; margin: 0; }
 
         /* Form Card */
@@ -231,7 +182,7 @@ if (empty($reviews)) {
         .star-row { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
         .star-btn { width: 44px; height: 44px; border-radius: 12px; border: 1px solid #e3dfd8; background: #faf9f6; font-size: 21px; color: #c9c4bc; cursor: pointer; transition: .2s; }
         .star-btn.active, .star-btn:hover { background: var(--soft-orange, #fff0e5); border-color: var(--orange, #ff6b00); color: var(--orange, #ff6b00); transform: translateY(-2px); }
-        .rating-hint { font-size: 12px; color: #ff6b00; font-weight: 700; margin-left: 4px; }
+        .rating-hint { font-size: 12px; color: #b34200; font-weight: 700; margin-left: 4px; }
         
         .cat-row { display: flex; flex-wrap: wrap; gap: 8px; }
         .cat-pill { padding: 9px 16px; border-radius: 999px; border: 1px solid #e3dfd8; background: #fff; font-size: 12px; font-weight: 700; color: #555; cursor: pointer; transition: .2s; }
@@ -241,10 +192,10 @@ if (empty($reviews)) {
         .fb-input, .fb-textarea { width: 100%; padding: 13px 16px; border: 1px solid #e3dfd8; border-radius: 12px; font-family: inherit; font-size: 13px; color: #171717; background: #faf9f6; transition: border-color 0.2s, box-shadow 0.2s; }
         .fb-input:focus, .fb-textarea:focus { border-color: #ff6b00; box-shadow: 0 0 0 4px rgba(255, 107, 0, 0.12); outline: none; background: #fff; }
         
-        .char-row { display: flex; justify-content: flex-end; font-size: 11px; color: #8b867d; margin-top: 6px; font-weight: 600; }
+        .char-row { display: flex; justify-content: flex-end; font-size: 11px; color: #69655e; margin-top: 6px; font-weight: 600; }
         .quick-tags { display: flex; flex-wrap: wrap; gap: 8px; }
         .quick-tag { border: 0; background: #fff0e5; color: #a94308; border-radius: 999px; padding: 7px 14px; font-size: 11px; font-weight: 700; cursor: pointer; transition: .2s; }
-        .quick-tag:hover { background: #ff6b00; color: #fff; }
+        .quick-tag:hover { background: #c74e00; color: #fff; }
 
         /* Modal Overlays */
         .fb-modal-overlay { position: fixed; inset: 0; background: rgba(16, 16, 16, 0.65); backdrop-filter: blur(6px); display: none; place-items: center; z-index: 1000; padding: 20px; }
@@ -252,7 +203,7 @@ if (empty($reviews)) {
         .fb-modal-box { background: #fff; border-radius: 24px; max-width: 420px; width: 100%; padding: 36px 30px; text-align: center; box-shadow: 0 24px 60px rgba(0, 0, 0, 0.25); animation: fbPopIn 0.25s ease; }
         .fb-modal-icon { width: 60px; height: 60px; border-radius: 18px; margin: 0 auto 16px; display: grid; place-items: center; font-size: 28px; }
         .fb-modal-icon.success { background: #e5f5e8; color: #298347; }
-        .fb-modal-icon.warn { background: #fff0e5; color: #ff6b00; }
+        .fb-modal-icon.warn { background: #fff0e5; color: #b34200; }
         .fb-modal-box h3 { font: 800 22px 'Manrope', sans-serif; margin: 0 0 8px; color: #171717; }
         .fb-modal-box p { font-size: 13px; color: #666; line-height: 1.7; margin: 0 0 24px; }
         .fb-modal-actions { display: flex; gap: 12px; justify-content: center; }
@@ -263,7 +214,7 @@ if (empty($reviews)) {
         .testimonials-sec { margin-top: 60px; padding: 20px 10px; background: transparent; border: none; box-shadow: none; }
         .testimonials-head { text-align: center; margin-bottom: 35px; }
         .testimonials-head h2 { font: 800 32px 'Manrope', sans-serif; letter-spacing: -1.2px; margin: 6px 0 6px; color: #171717; }
-        .testimonials-head p { font-size: 13px; color: #77736c; margin: 0; }
+        .testimonials-head p { font-size: 13px; color: #69655e; margin: 0; }
         
         .review-item { padding: 22px 0; border-bottom: 1px solid #e8e3dc; }
         .review-item:last-child { border-bottom: none; }
@@ -273,13 +224,13 @@ if (empty($reviews)) {
         .review-meta { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; width: 100%; }
         .review-name { font-weight: 800; font-size: 14px; color: #171717; }
         .review-badge { background: #fef3c7; color: #92400e; font-size: 10px; font-weight: 800; padding: 3px 8px; border-radius: 999px; }
-        .review-rating { color: #f59e0b; font-size: 13px; font-weight: 700; }
-        .review-date { font-size: 11px; color: #888; margin-left: auto; }
+        .review-rating { color: #8f5a00; font-size: 13px; font-weight: 700; }
+        .review-date { font-size: 11px; color: #666; margin-left: auto; }
         
         .review-body { font-size: 13.5px; color: #444; line-height: 1.6; margin: 0 0 10px 56px; }
         /* Navigation Links Hover Effect */
 .nav-links a:not(.btn-primary):hover {
-    color: #ff6b00 !important;
+    color: #b34200 !important;
     transform: translateY(-1px);
     transition: color 0.25s ease, transform 0.25s ease;
 }
@@ -324,18 +275,18 @@ if (empty($reviews)) {
             .review-body, .review-actions { margin-left: 0; }
         }
         .nav-links a[href*="feedback.php"] {
-    color: #ff6b00 !important;
+    color: #b34200 !important;
     font-weight: 700 !important;
 }
 
         /* Meatball Menu Styles */
         .review-item { position: relative; }
         .meatball-container { position: relative; margin-left: auto; }
-        .meatball-btn { background: none; border: 0; font-size: 18px; font-weight: 800; cursor: pointer; color: #777; padding: 4px 8px; border-radius: 6px; }
+        .meatball-btn { background: none; border: 0; font-size: 18px; font-weight: 800; cursor: pointer; color: #666; padding: 4px 8px; border-radius: 6px; }
         .meatball-btn:hover { background: #f3f1ec; color: #171717; }
         .meatball-dropdown { display: none; position: absolute; right: 0; top: 100%; background: #fff; border: 1px solid #e3dfd8; border-radius: 10px; box-shadow: 0 8px 20px rgba(0,0,0,0.1); padding: 6px; z-index: 50; min-width: 110px; }
         .meatball-dropdown.show { display: block; }
-        .delete-option-btn { background: none; border: 0; width: 100%; text-align: left; padding: 8px 12px; font-size: 12px; font-weight: 700; color: #ff6b00; border-radius: 6px; cursor: pointer; display: flex; align-items: center; gap: 6px; }
+        .delete-option-btn { background: none; border: 0; width: 100%; text-align: left; padding: 8px 12px; font-size: 12px; font-weight: 700; color: #b34200; border-radius: 6px; cursor: pointer; display: flex; align-items: center; gap: 6px; }
         .delete-option-btn:hover { background: #fef2f2; }
     </style>
 </head>
@@ -346,9 +297,9 @@ if (empty($reviews)) {
   <a class="brand" href="<?= BASE_URL ?>/index.php" style="display: flex !important; align-items: center !important; text-decoration: none !important;">
     <img src="<?= BASE_URL ?>/assets/images/logo.png" alt="Smart Serve Logo" style="height: 60px; width: auto;">
   </a>
-  <link rel="icon" href="logo.png">
+  <link rel="icon" href="<?= BASE_URL ?>/assets/images/logo.png">
   <button class="menu-toggle" id="menuToggle" aria-label="Toggle Menu">☰</button>
-  <nav class="nav-links" id="navLinks" style="display: flex !important; align-items: left !important; gap: 28px !important;">
+  <nav class="nav-links" id="navLinks" style="align-items: left !important; gap: 28px !important;">
    <a href="<?= BASE_URL ?>/index.php" class="nav-item">Home</a>
    <a href="<?= BASE_URL ?>/index.php#menu" class="nav-item" data-target="menu">Menu</a>
     <a href="<?= BASE_URL ?>/order track/track_order.php" class="nav-item">Track Order</a>
@@ -369,7 +320,7 @@ if (empty($reviews)) {
 <div class="fb-hero-wrap">
     <img src="https://images.unsplash.com/photo-1554118811-1e0d58224f24?q=80&w=2000&auto=format&fit=crop" alt="Café Ambience" class="fb-hero-bg">
     <div class="fb-hero-content">
-        <div class="eyebrow"><span class="pulse-dot" style="width:6px;height:6px;background:#ff6b00;border-radius:50%;display:inline-block;"></span> We Value Your Voice</div>
+        <div class="eyebrow"><span class="pulse-dot" style="width:6px;height:6px;background:#c74e00;border-radius:50%;display:inline-block;"></span> We Value Your Voice</div>
         <h1>Help Us Make <span>Smart Serve</span> Better!</h1>
         <p>Had a great meal or noticed something we can improve? Share your feedback with us and help elevate your campus dining experience.</p>
     </div>
@@ -384,6 +335,7 @@ if (empty($reviews)) {
         <?php endif; ?>
 
         <form id="feedbackForm" method="POST" action="feedback.php">
+            <?= csrf_field() ?>
             <input type="hidden" name="rating" id="ratingInput" value="5">
             <input type="hidden" name="category" id="categoryInput" value="Food Quality">
 
@@ -412,8 +364,13 @@ if (empty($reviews)) {
 
             <div class="fb-grid-2 fb-group">
                 <div>
-                    <label class="fb-label" for="token_code">Order Token / ID (Optional)</label>
-                    <input class="fb-input" type="text" id="token_code" name="token_code" placeholder="e.g. SS1042">
+                    <label class="fb-label" for="order_id">Which order? *</label>
+                    <select class="fb-input" id="order_id" name="order_id" <?= $isLoggedIn ? 'required' : '' ?>>
+                        <option value=""><?= !$isLoggedIn || $reviewableOrders ? 'Choose a completed order' : 'No completed orders to review yet' ?></option>
+                        <?php foreach ($reviewableOrders as $ord): ?>
+                            <option value="<?= (int)$ord['id'] ?>"><?= e($ord['token_code']) ?> (<?= e(date('M j, Y', strtotime($ord['created_at']))) ?>)</option>
+                        <?php endforeach; ?>
+                    </select>
                 </div>
                 <div>
                     <label class="fb-label" for="customer_email">Your Email </label>
@@ -427,7 +384,7 @@ if (empty($reviews)) {
                 <label class="fb-label" for="customer_name">Your Name *</label>
                 <input class="fb-input" type="text" id="customer_name" name="customer_name"
                        value="<?= htmlspecialchars($loggedInName) ?>"
-                       placeholder="Your Name" required>
+                       placeholder="Your Name" required <?= $isLoggedIn ? 'readonly' : '' ?>>
             </div>
 
             <div class="fb-group">
@@ -461,6 +418,7 @@ if (empty($reviews)) {
         </div>
 
         <div style="margin-top: 25px;">
+            <?php if (!$reviews): ?><p style="text-align:center; color:#69655e;">No reviews yet. Be the first to share your experience!</p><?php endif; ?>
             <?php foreach ($reviews as $rev): ?>
     <?php
         $name = $rev['customer_name'] ?? 'Student';
@@ -473,7 +431,7 @@ if (empty($reviews)) {
         $timeAgo = isset($rev['created_at']) ? date('M j, Y', strtotime($rev['created_at'])) : 'Recently';
         
         // Check if current logged-in user owns this review
-        $isOwner = $isLoggedIn && !empty($loggedInName) && (trim($loggedInName) === trim($name));
+        $isOwner = $isLoggedIn && (int)($rev['customer_id'] ?? 0) === $customerId;
     ?>
     <div class="review-item" id="review-<?= $revId ?>">
         <div class="review-header">
@@ -497,7 +455,7 @@ if (empty($reviews)) {
             </div>
         </div>
         <div class="review-body">
-            <?= htmlspecialchars($rev['comments']) ?>
+            <?= htmlspecialchars(preg_replace('/\(Token: [^)]*\)\s*/', '', $rev['comments'])) /* older reviews include the pickup token */ ?>
         </div>
     </div>
 <?php endforeach; ?>
@@ -537,7 +495,7 @@ if (empty($reviews)) {
         <p>Do you want to delete this feedback?</p>
         <div class="fb-modal-actions">
             <button type="button" class="btn-outline-pill" id="cancelDeleteBtn">No</button>
-            <button type="button" class="btn btn-primary" id="confirmDeleteBtn" style="background:#ff6b00; border-color:#dc2626;">Yes, Delete</button>
+            <button type="button" class="btn btn-primary" id="confirmDeleteBtn" style="background:#c74e00; border-color:#dc2626;">Yes, Delete</button>
         </div>
     </div>
 </div>
@@ -594,7 +552,7 @@ if (empty($reviews)) {
                 <span class="footer-step-number">03</span>
                 <p>Collect your order on time</p>
             </div>
-            <a href="#menu" class="footer-order-btn">
+            <a href="<?= BASE_URL ?>/index.php#menu" class="footer-order-btn">
                 Order Now <span aria-hidden="true">↗</span>
             </a>
         </div>
@@ -609,7 +567,7 @@ if (empty($reviews)) {
             <span class="footer-tagline-icon" aria-hidden="true">◇</span>
             Designed for smarter campus dining.
         </p>
-        <a href="#home" class="footer-top" aria-label="Back to top">↑</a>
+        <a href="#top" class="footer-top" aria-label="Back to top">↑</a>
     </div>
 </footer>
 
@@ -754,6 +712,7 @@ if (empty($reviews)) {
             if (!feedbackToDelete) return;
 
             const formData = new FormData();
+            formData.append('csrf_token', <?= json_encode(csrf_token()) ?>);
             formData.append('action', 'delete');
             formData.append('feedback_id', feedbackToDelete);
 

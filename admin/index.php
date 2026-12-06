@@ -5,18 +5,52 @@ if (empty($_SESSION['admin_logged_in'])) { header('Location: ' . BASE_URL . '/ad
 
 
 
+// Search and page of the order list. Forms return to the same view.
+define('ORDERS_PER_PAGE', 50);
+$search = trim($_GET['q'] ?? '');
+$page = max(1, (int)($_GET['page'] ?? 1));
+function orders_url(string $search, int $page): string {
+    $query = http_build_query(array_filter(['q' => $search, 'page' => $page > 1 ? $page : null], fn($v) => $v !== null && $v !== ''));
+    return BASE_URL . '/admin/index.php' . ($query !== '' ? '?' . $query : '');
+}
+$ordersUrl = orders_url($search, $page);
+
+// Deletes an uploaded photo once no menu item uses it. Links to other sites are left alone.
+function delete_unused_photo(PDO $pdo, ?string $imageUrl): void {
+    if (!preg_match('~^assets/uploads/[a-f0-9]{32}\.(?:jpe?g|png|webp|gif)$~D', (string)$imageUrl)) return;
+    $st = $pdo->prepare('SELECT COUNT(*) FROM food_items WHERE image_url = ?');
+    $st->execute([$imageUrl]);
+    $file = dirname(__DIR__) . '/' . $imageUrl;
+    if ((int)$st->fetchColumn() === 0 && is_file($file)) unlink($file);
+}
+
 // Handle Form Submissions (Order Status Updates & Food Item Add/Edit)
 if ($_SERVER['REQUEST_METHOD'] === 'POST') {
+    // PHP drops the whole form when an upload is larger than post_max_size
+    if (!$_POST && (int)($_SERVER['CONTENT_LENGTH'] ?? 0) > 0) {
+        $_SESSION['admin_error'] = 'That upload is too large. Please choose an image under ' . ini_get('upload_max_filesize') . '.';
+        header('Location: ' . $ordersUrl);
+        exit;
+    }
+    csrf_check();
     if (isset($_POST['order_id'])) {
         $orderId = filter_input(INPUT_POST, 'order_id', FILTER_VALIDATE_INT);
         $status = (string)($_POST['order_status'] ?? '');
         $allowed = ['Pending', 'Preparing', 'Ready', 'Completed', 'Uncollected', 'Cancelled'];
         
         if ($orderId && in_array($status, $allowed, true)) {
-            $prev = $pdo->prepare("SELECT order_status FROM customer_orders WHERE id=?");
+            $pdo->beginTransaction();
+            $prev = $pdo->prepare("SELECT order_status FROM customer_orders WHERE id=? FOR UPDATE");
 $prev->execute([$orderId]);
 $prevStatus = (string)$prev->fetchColumn();
 $refundMsg = '';
+            // Payment and points were already returned, so a cancelled order stays cancelled
+            if ($prevStatus === 'Cancelled' && $status !== 'Cancelled') {
+                $pdo->rollBack();
+                $_SESSION['admin_error'] = 'This order was cancelled and cannot be reopened. Please place a new order.';
+                header('Location: ' . $ordersUrl);
+                exit;
+            }
             // 1. Update order status and handle automatic payment update if Completed
            if ($status === 'Completed') {
     $chk = $pdo->prepare("SELECT payment_method, payment_status FROM customer_orders WHERE id=?");
@@ -24,21 +58,27 @@ $refundMsg = '';
     $o = $chk->fetch();
 
     if ($o && $o['payment_method'] === 'Online' && $o['payment_status'] !== 'Paid') {
-        $_SESSION['admin_error'] = 'Online payment is not verified yet. Verify it in the Payments page first.';
-        header('Location: ' . BASE_URL . '/admin/index.php');
+        $pdo->rollBack();
+        $_SESSION['admin_error'] = 'This online order has not been paid. If the customer paid at the counter, choose "Switch to cash" first, then mark it Completed.';
+        header('Location: ' . $ordersUrl);
         exit;
     }
 }
             if ($status === 'Completed') {
                 $stmt = $pdo->prepare('UPDATE customer_orders SET order_status=?, payment_status = CASE WHEN payment_status = "Pending" THEN "Paid" ELSE payment_status END WHERE id=?');
                 $stmt->execute([$status, $orderId]);
+                award_order_points($pdo, (int)$orderId);
             } else {
                 $stmt = $pdo->prepare('UPDATE customer_orders SET order_status=? WHERE id=?');
                 $stmt->execute([$status, $orderId]);
+                // Completed by mistake: take back the points it earned
+                if ($prevStatus === 'Completed' && $status !== 'Cancelled') reverse_order_points($pdo, (int)$orderId, false);
             }
             
             // 2. Handle Food Waste Log based on status
-            if ($status === 'Uncollected') {
+            if ($status === 'Uncollected' && $prevStatus === 'Uncollected') {
+                // Already logged: saving the same status again must not count the food twice
+            } elseif ($status === 'Uncollected') {
                 $staff_user = 'Admin Staff';
                 $itemStmt = $pdo->prepare("SELECT food_item_id, quantity FROM order_details WHERE order_id = ?");
                 $itemStmt->execute([$orderId]);
@@ -48,13 +88,8 @@ $refundMsg = '';
                     $food_item_id = $item['food_item_id'];
                     $quantity = $item['quantity'];
 
-                    // Check if already logged to prevent duplicates
-                    $checkLog = $pdo->prepare("SELECT COUNT(*) FROM food_waste WHERE order_id = ? AND food_item_id = ?");
-                    $checkLog->execute([$orderId, $food_item_id]);
-                    if ($checkLog->fetchColumn() == 0) {
-                        $wasteStmt = $pdo->prepare("INSERT INTO food_waste (order_id, food_item_id, quantity, reason, recorded_by) VALUES (?, ?, ?, 'Uncollected', ?)");
-                        $wasteStmt->execute([$orderId, $food_item_id, $quantity, $staff_user]);
-                    }
+                    $wasteStmt = $pdo->prepare("INSERT INTO food_waste (order_id, food_item_id, quantity, reason, recorded_by) VALUES (?, ?, ?, 'Uncollected', ?)");
+                    $wasteStmt->execute([$orderId, $food_item_id, $quantity, $staff_user]);
                 }
             } else {
                 // If status is changed *away* from Uncollected, remove it from the food waste records table
@@ -63,17 +98,38 @@ $refundMsg = '';
             }
            if ($status === 'Cancelled' && $prevStatus !== 'Cancelled') {
     $refunded = refund_order($pdo, (int)$orderId, $prevStatus);
+    reverse_order_points($pdo, (int)$orderId);
+    // Once the kitchen has started, the food is used up
+    if ($prevStatus === 'Pending') restore_order_stock($pdo, (int)$orderId);
     if ($refunded > 0) $refundMsg = ' Rs. ' . number_format($refunded, 0) . ' refunded to the customer.';
 }
+$pdo->commit();
 $_SESSION['admin_message'] = 'Order status, payment, and food waste logs updated successfully.' . $refundMsg;
         }
+    }
+    elseif (isset($_POST['cash_order'])) {
+        $stmt = $pdo->prepare("UPDATE customer_orders SET payment_method='Cash', payment_status='Pending' WHERE id=? AND payment_method='Online' AND payment_status IN ('Pending','Failed') AND order_status <> 'Cancelled'");
+        $stmt->execute([filter_input(INPUT_POST, 'cash_order', FILTER_VALIDATE_INT) ?: 0]);
+        if ($stmt->rowCount()) $_SESSION['admin_message'] = 'Order switched to cash. Mark it Completed once the customer has paid.';
+        else $_SESSION['admin_error'] = 'This order can no longer be switched to cash.';
+    }
+    elseif (isset($_POST['delete_review'])) {
+        $stmt = $pdo->prepare('DELETE FROM feedback WHERE id=?');
+        $stmt->execute([filter_input(INPUT_POST, 'delete_review', FILTER_VALIDATE_INT) ?: 0]);
+        $_SESSION['admin_message'] = 'Review deleted.';
     }
     elseif (isset($_POST['save_item'])) {
         $itemId = filter_input(INPUT_POST, 'item_id', FILTER_VALIDATE_INT);
         $name = trim($_POST['name'] ?? '');
+        $description = trim($_POST['description'] ?? '');
         $categoryId = filter_input(INPUT_POST, 'category_id', FILTER_VALIDATE_INT) ?: null;
+        $categoryStmt = $pdo->prepare('SELECT COUNT(*) FROM categories WHERE id=?');
+        $categoryStmt->execute([$categoryId ?? 0]);
         $price = filter_input(INPUT_POST, 'price', FILTER_VALIDATE_FLOAT);
-        $stockQty = filter_input(INPUT_POST, 'stock_qty', FILTER_VALIDATE_INT) ?? 0;
+        $stockQty = ($_POST['stock_qty'] ?? '') === '' ? 0 : filter_input(INPUT_POST, 'stock_qty', FILTER_VALIDATE_INT);
+        // Stock is saved as a change, so items sold while the form was open are not added back
+        $originalStock = $itemId ? filter_input(INPUT_POST, 'original_stock', FILTER_VALIDATE_INT) : 0;
+        $itemError = '';
         $isAvailable = isset($_POST['is_available']) ? 1 : 0;
         
         $imageUrl = null;
@@ -82,51 +138,82 @@ $_SESSION['admin_message'] = 'Order status, payment, and food waste logs updated
             $stmt->execute([$itemId]);
             $existing = $stmt->fetch();
             $imageUrl = $existing['image_url'] ?? null;
+            if (!$existing) $itemError = 'This item was deleted. Please add it again.';
         }
+        $oldImageUrl = $imageUrl;
 
-        if (isset($_FILES['image']) && $_FILES['image']['error'] === UPLOAD_ERR_OK) {
-            $fileTmpPath = $_FILES['image']['tmp_name'];
-            $fileName = $_FILES['image']['name'];
-            $fileExtension = strtolower(pathinfo($fileName, PATHINFO_EXTENSION));
-            
-            $allowedExtensions = ['jpg', 'jpeg', 'png', 'webp', 'gif'];
-            if (in_array($fileExtension, $allowedExtensions, true)) {
+        if ($itemError !== '') {
+            // Nothing more to check
+        } elseif (empty($name) || !is_float($price) || $price < 0 || $price > 999999) {
+            $itemError = 'Please provide a valid item name and price.';
+        } elseif (mb_strlen($name) > 100) {
+            $itemError = 'The item name can be up to 100 characters.';
+        } elseif (mb_strlen($description) > 255) {
+            $itemError = 'The description can be up to 255 characters.';
+        } elseif ($categoryId !== null && !(int)$categoryStmt->fetchColumn()) {
+            $itemError = 'That category no longer exists. Please choose another one.';
+        } elseif (!is_int($stockQty) || $stockQty < 0 || $stockQty > 100000 || !is_int($originalStock)) {
+            $itemError = 'Stock quantity must be between 0 and 100,000.';
+        } elseif (isset($_FILES['image']) && $_FILES['image']['error'] !== UPLOAD_ERR_NO_FILE) {
+            // Check the file's contents, not its name, and pick the extension ourselves
+            $extensions = [IMAGETYPE_JPEG => 'jpg', IMAGETYPE_PNG => 'png', IMAGETYPE_WEBP => 'webp', IMAGETYPE_GIF => 'gif'];
+            $info = $_FILES['image']['error'] === UPLOAD_ERR_OK ? @getimagesize($_FILES['image']['tmp_name']) : false;
+            $extension = $info ? ($extensions[$info[2]] ?? null) : null;
+            if ($extension === null) {
+                $itemError = 'The image could not be used. Please upload a JPG, PNG, WebP or GIF that is not too large.';
+            } else {
                 $uploadFileDir = dirname(__DIR__) . '/assets/uploads/';
                 if (!is_dir($uploadFileDir)) { mkdir($uploadFileDir, 0755, true); }
-                $newFileName = md5(time() . $fileName) . '.' . $fileExtension;
-                $dest_path = $uploadFileDir . $newFileName;
-                if (move_uploaded_file($fileTmpPath, $dest_path)) {
+                $newFileName = bin2hex(random_bytes(16)) . '.' . $extension;
+                if (move_uploaded_file($_FILES['image']['tmp_name'], $uploadFileDir . $newFileName)) {
                     $imageUrl = 'assets/uploads/' . $newFileName;
+                } else {
+                    $itemError = 'The image could not be saved.';
                 }
             }
         }
-        
-        if (!empty($name) && $price !== false) {
+
+        if ($itemError === '') {
             if ($itemId) {
-                $stmt = $pdo->prepare('UPDATE food_items SET name=?, category_id=?, price=?, stock_qty=?, is_available=?, image_url=? WHERE id=?');
-                $stmt->execute([$name, $categoryId, $price, $stockQty, $isAvailable, $imageUrl, $itemId]);
+                $stmt = $pdo->prepare('UPDATE food_items SET name=?, description=?, category_id=?, price=?, stock_qty=GREATEST(0, stock_qty + ?), is_available=?, image_url=? WHERE id=?');
+                $stmt->execute([$name, $description, $categoryId, $price, $stockQty - $originalStock, $isAvailable, $imageUrl, $itemId]);
+                if ($oldImageUrl !== $imageUrl) delete_unused_photo($pdo, $oldImageUrl);
                 $_SESSION['admin_message'] = 'Food item updated successfully.';
             } else {
-                $stmt = $pdo->prepare('INSERT INTO food_items (name, category_id, price, stock_qty, is_available, image_url) VALUES (?, ?, ?, ?, ?, ?)');
-                $stmt->execute([$name, $categoryId, $price, $stockQty, $isAvailable, $imageUrl]);
+                $stmt = $pdo->prepare('INSERT INTO food_items (name, description, category_id, price, stock_qty, is_available, image_url) VALUES (?, ?, ?, ?, ?, ?, ?)');
+                $stmt->execute([$name, $description, $categoryId, $price, $stockQty, $isAvailable, $imageUrl]);
                 $_SESSION['admin_message'] = 'New food item added successfully.';
             }
         } else {
-            $_SESSION['admin_error'] = 'Please provide a valid item name and price.';
+            $_SESSION['admin_error'] = $itemError;
         }
     }
-    header('Location: ' . BASE_URL . '/admin/index.php'); 
-    exit;
-}
-// Handle Delete Food Item Action
-if (isset($_GET['action']) && $_GET['action'] === 'delete_item' && isset($_GET['id'])) {
-    $delId = filter_input(INPUT_GET, 'id', FILTER_VALIDATE_INT);
-    if ($delId) {
-        $stmt = $pdo->prepare('DELETE FROM food_items WHERE id=?');
-        $stmt->execute([$delId]);
-        $_SESSION['admin_message'] = 'Food item deleted successfully.';
+    elseif (isset($_POST['reset_customer'])) {
+        $customerId = filter_input(INPUT_POST, 'reset_customer', FILTER_VALIDATE_INT);
+        $find = $pdo->prepare('SELECT email FROM customer_rewards WHERE id=?');
+        $find->execute([$customerId ?: 0]);
+        $customerEmail = $find->fetchColumn();
+        if ($customerEmail !== false) {
+            $tempPassword = bin2hex(random_bytes(6));
+            $pdo->prepare('UPDATE customer_rewards SET password=?, session_version=session_version+1 WHERE id=?')
+                ->execute([password_hash($tempPassword, PASSWORD_DEFAULT), $customerId]);
+            $pdo->prepare("DELETE FROM login_attempts WHERE scope='customer' AND account=?")->execute([$customerEmail]);
+            $_SESSION['admin_message'] = "Temporary password for {$customerEmail}: {$tempPassword} (shown only once). Ask the customer to change it on their account page.";
+        }
     }
-    header('Location: ' . BASE_URL . '/admin/index.php');
+    elseif (isset($_POST['delete_item'])) {
+        $delId = filter_input(INPUT_POST, 'delete_item', FILTER_VALIDATE_INT);
+        if ($delId) {
+            $photoStmt = $pdo->prepare('SELECT image_url FROM food_items WHERE id=?');
+            $photoStmt->execute([$delId]);
+            $photo = $photoStmt->fetchColumn();
+            $stmt = $pdo->prepare('DELETE FROM food_items WHERE id=?');
+            $stmt->execute([$delId]);
+            delete_unused_photo($pdo, $photo ?: null);
+            $_SESSION['admin_message'] = 'Food item deleted successfully.';
+        }
+    }
+    header('Location: ' . $ordersUrl); 
     exit;
 }
 
@@ -149,31 +236,27 @@ $stats = [
     'pending' => (int)$pdo->query("SELECT COUNT(*) FROM customer_orders WHERE order_status IN ('Pending','Preparing')")->fetchColumn(),
     'low' => (int)$pdo->query("SELECT COUNT(*) FROM food_items WHERE stock_qty <= 5 AND is_available=1")->fetchColumn()
 ];
-$orders = $pdo->query("SELECT o.*, s.slot_label FROM customer_orders o LEFT JOIN pickup_slots s ON s.id=o.pickup_slot_id ORDER BY o.created_at DESC LIMIT 100")->fetchAll();
-$orderItemsMap = [];
-
-if (!empty($orders)) {
-$orderIds = array_column($orders, 'id');
-$placeholders = implode(',', array_fill(0, count($orderIds), '?'));
-$itemsStmt = $pdo->prepare("
-SELECT od.order_id, od.quantity, COALESCE(NULLIF(od.item_name, ''), fi.name, 'Item') AS food_name
-FROM order_details od
-LEFT JOIN food_items fi ON fi.id = od.food_item_id
-WHERE od.order_id IN ($placeholders)
-");
-$itemsStmt->execute($orderIds);
-foreach ($itemsStmt->fetchAll(PDO::FETCH_ASSOC) as $row) {
-$orderItemsMap[(int)$row['order_id']][] = e($row['food_name']) . ' ×' . (int)$row['quantity'];
-}
-
-} 
+$like = '%' . addcslashes($search, '%_\\') . '%';
+$orderWhere = $search === '' ? '' : 'WHERE o.token_code LIKE ? OR o.customer_name LIKE ? OR o.customer_email LIKE ?';
+$orderParams = $search === '' ? [] : [$like, $like, $like];
+$countStmt = $pdo->prepare("SELECT COUNT(*) FROM customer_orders o $orderWhere");
+$countStmt->execute($orderParams);
+$orderCount = (int)$countStmt->fetchColumn();
+$pageCount = max(1, (int)ceil($orderCount / ORDERS_PER_PAGE));
+$page = min($page, $pageCount);
+$ordersStmt = $pdo->prepare("SELECT o.*, s.slot_label FROM customer_orders o LEFT JOIN pickup_slots s ON s.id=o.pickup_slot_id $orderWhere ORDER BY o.created_at DESC, o.id DESC LIMIT " . ORDERS_PER_PAGE . " OFFSET " . (($page - 1) * ORDERS_PER_PAGE));
+$ordersStmt->execute($orderParams);
+$orders = $ordersStmt->fetchAll();
+$orderItemsMap = array_map(fn($lines) => array_map('e', $lines), order_items($pdo, array_column($orders, 'id')));
 $items = $pdo->query("SELECT f.*, c.name category_name FROM food_items f LEFT JOIN categories c ON c.id=f.category_id ORDER BY f.name")->fetchAll();
 $categories = $pdo->query("SELECT * FROM categories ORDER BY name")->fetchAll();
+
+$reviews = $pdo->query("SELECT id, customer_name, rating, comments, created_at FROM feedback ORDER BY id DESC LIMIT 100")->fetchAll();
 
 // SECURE CUSTOMERS FETCH
 $studentsList = [];
 try {
-    $stmt = $pdo->query("SELECT customer_name AS full_name, email, rewards_points FROM customer_rewards ORDER BY rewards_points DESC");
+    $stmt = $pdo->query("SELECT id, customer_name AS full_name, email, rewards_points FROM customer_rewards ORDER BY rewards_points DESC");
     $studentsList = $stmt->fetchAll(PDO::FETCH_ASSOC);
 } catch (Throwable $e) {
     $studentsList = [];
@@ -230,21 +313,21 @@ try {
             z-index: 100;
         }
         .admin-header .brand { color: var(--dark); text-decoration: none; font-weight: 800; display: flex; align-items: center; gap: 12px; font-size: 1.1rem; }
-        .admin-header .brand .orange { color: var(--primary); }
+        .admin-header .brand .orange { color: #b34200; }
         
         .admin-main-wrap { max-width: 1280px; margin: 40px auto; padding: 0 24px; flex: 1; width: 100%; }
         .dashboard-title-row { display: flex; justify-content: space-between; align-items: flex-end; margin-bottom: 30px; flex-wrap: wrap; gap: 20px; }
         .dashboard-title-row h1 { font-size: 2.2rem; font-weight: 800; color: var(--dark); margin: 5px 0 0 0; letter-spacing: -0.5px; }
-        .dashboard-title-row .eyebrow { font-size: 0.75rem; font-weight: 800; color: var(--primary); letter-spacing: 1.5px; text-transform: uppercase; }
+        .dashboard-title-row .eyebrow { font-size: 0.75rem; font-weight: 800; color: #b34200; letter-spacing: 1.5px; text-transform: uppercase; }
         
         /* Stats Grid */
         .admin-stats-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 20px; margin-bottom: 35px; }
         .admin-stat-card { background: var(--card-bg); border: 1px solid #fbd38d88; border-radius: var(--radius); padding: 25px; box-shadow: 0 4px 15px rgba(255,107,0,0.03); position: relative; overflow: hidden; transition: transform 0.2s; }
         .admin-stat-card:hover { transform: translateY(-3px); }
-        .admin-stat-card::before { content: ''; position: absolute; top: 0; left: 0; width: 5px; height: 100%; background: var(--primary); }
-        .admin-stat-card span { font-size: 0.8rem; font-weight: 800; color: #718096; text-transform: uppercase; letter-spacing: 0.5px; }
+        .admin-stat-card::before { content: ''; position: absolute; top: 0; left: 0; width: 5px; height: 100%; background: #c74e00; }
+        .admin-stat-card span { font-size: 0.8rem; font-weight: 800; color: #5a6779; text-transform: uppercase; letter-spacing: 0.5px; }
         .admin-stat-card strong { display: block; font-size: 2rem; font-weight: 800; color: var(--dark); margin: 8px 0 4px 0; letter-spacing: -0.5px; }
-        .admin-stat-card small { font-size: 0.85rem; color: #a0aec0; }
+        .admin-stat-card small { font-size: 0.85rem; color: #5a6779; }
         .admin-section-tabs {
     display: flex;
     flex-wrap: wrap;
@@ -266,10 +349,10 @@ try {
 .admin-sec-tab:hover {
     background: #ffe8cc;
     border-color: #ff6b00;
-    color: #ff6b00;
+    color: #b34200;
 }
 .admin-sec-tab.active {
-    background: #ff6b00;
+    background: #c74e00;
     border-color: #ff6b00;
     color: #ffffff;
     box-shadow: 0 4px 12px rgba(255, 107, 0, 0.25);
@@ -285,7 +368,7 @@ try {
         .admin-panel { background: var(--peach-bg); border: 1px solid #fbd38d88; border-radius: var(--radius); box-shadow: var(--shadow); margin-bottom: 35px; overflow: hidden; }
         .admin-panel-heading { padding: 25px 30px; border-bottom: 1px solid #fbd38d66; display: flex; justify-content: space-between; align-items: center; background: var(--peach-head); }
         .admin-panel-heading h2 { margin: 0; font-size: 1.35rem; font-weight: 800; color: var(--dark); }
-        .admin-panel-heading p { margin: 6px 0 0 0; font-size: 0.9rem; color: #718096; }
+        .admin-panel-heading p { margin: 6px 0 0 0; font-size: 0.9rem; color: #5a6779; }
         
         /* Stylish Peach Form Card */
         .form-card { background: #ffffff; padding: 30px; border: 1px solid #fbd38daa; border-radius: 14px; margin: 25px 30px; box-shadow: 0 4px 15px rgba(255, 107, 0, 0.04); }
@@ -305,32 +388,32 @@ try {
         .item-thumb { width: 48px; height: 48px; object-fit: cover; border-radius: 10px; vertical-align: middle; margin-right: 14px; border: 2px solid #fbd38d; box-shadow: 0 2px 8px rgba(0,0,0,0.05); }
         
         /* Modern Buttons & Badges */
-        .btn-primary-admin { background: linear-gradient(135deg, #ff6b00 0%, #ff8e3c 100%); color: #fff; border: none; padding: 13px 26px; border-radius: 10px; font-weight: 800; font-size: 0.95rem; cursor: pointer; text-decoration: none; display: inline-flex; align-items: center; gap: 8px; box-shadow: 0 4px 15px rgba(255, 107, 0, 0.3); transition: transform 0.2s, box-shadow 0.2s; }
+        .btn-primary-admin { background: linear-gradient(135deg, #b84500 0%, #c74e00 100%); color: #fff; border: none; padding: 13px 26px; border-radius: 10px; font-weight: 800; font-size: 0.95rem; cursor: pointer; text-decoration: none; display: inline-flex; align-items: center; gap: 8px; box-shadow: 0 4px 15px rgba(255, 107, 0, 0.3); transition: transform 0.2s, box-shadow 0.2s; }
         .btn-primary-admin:hover { transform: translateY(-2px); box-shadow: 0 6px 20px rgba(255, 107, 0, 0.4); }
         
         .btn-secondary-admin { background: #fff1e6; color: #744210; border: 1px solid #fbd38d; padding: 10px 20px; border-radius: 50px; font-weight: 700; font-size: 0.85rem; text-decoration: none; display: inline-flex; align-items: center; gap: 6px; transition: all 0.2s ease; }
-        .btn-secondary-admin:hover { background: #ffe8cc; border-color: var(--primary); color: var(--primary); box-shadow: 0 4px 12px rgba(255,107,0,0.15); }
+        .btn-secondary-admin:hover { background: #ffe8cc; border-color: var(--primary); color: #b34200; box-shadow: 0 4px 12px rgba(255,107,0,0.15); }
         
-        .btn-danger-admin { background: #fff5f5; color: #e53e3e; border: 1px solid #fed7d7; padding: 9px 16px; border-radius: 8px; font-weight: 700; font-size: 0.85rem; text-decoration: none; display: inline-block; transition: background 0.2s; }
+        .btn-danger-admin { background: #fff5f5; color: #c22727; border: 1px solid #fed7d7; padding: 9px 16px; border-radius: 8px; font-weight: 700; font-size: 0.85rem; text-decoration: none; display: inline-block; transition: background 0.2s; }
         .btn-danger-admin:hover { background: #e53e3e; color: #fff; }
 
         .status-form { display: flex; align-items: center; gap: 8px; }
         .status-form select { padding: 8px 12px; border: 2px solid #fbd38d; border-radius: 8px; font-size: 0.85rem; background: #fff; font-weight: 600; }
-        .small-update { background: var(--primary); color: #fff; border: none; padding: 9px 16px; border-radius: 8px; font-weight: 800; font-size: 0.85rem; cursor: pointer; box-shadow: 0 2px 8px rgba(255,107,0,0.2); transition: transform 0.1s; }
-        .small-update:hover { background: var(--primary-hover); transform: translateY(-1px); }
+        .small-update { background: #c74e00; color: #fff; border: none; padding: 9px 16px; border-radius: 8px; font-weight: 800; font-size: 0.85rem; cursor: pointer; box-shadow: 0 2px 8px rgba(255,107,0,0.2); transition: transform 0.1s; }
+        .small-update:hover { background: #a84200; transform: translateY(-1px); }
 
         .status-pill { padding: 6px 14px; border-radius: 50px; font-size: 0.75rem; font-weight: 800; display: inline-block; text-transform: uppercase; letter-spacing: 0.5px; }
-        .status-pending { background: #fffaf0; color: #dd6b20; border: 1px solid #feebc8; }
-        .status-preparing { background: #ebf8ff; color: #3182ce; border: 1px solid #bee3f8; }
-        .status-ready { background: #f0fff4; color: #38a169; border: 1px solid #c6f6d5; }
+        .status-pending { background: #fffaf0; color: #a8480a; border: 1px solid #feebc8; }
+        .status-preparing { background: #ebf8ff; color: #2464a3; border: 1px solid #bee3f8; }
+        .status-ready { background: #f0fff4; color: #23723f; border: 1px solid #c6f6d5; }
         .status-completed { background: #f7fafc; color: #4a5568; border: 1px solid #e2e8f0; }
-        .status-cancelled { background: #fff5f5; color: #e53e3e; border: 1px solid #fed7d7; }
+        .status-cancelled { background: #fff5f5; color: #c22727; border: 1px solid #fed7d7; }
 
         .alert { padding: 16px 22px; border-radius: 12px; margin-bottom: 25px; font-weight: 700; font-size: 0.95rem; box-shadow: 0 4px 12px rgba(0,0,0,0.03); }
         .alert.success { background: #f0fff4; color: #276749; border: 1px solid #c6f6d5; }
         .alert.error { background: #fff5f5; color: #9b2c2c; border: 1px solid #fed7d7; }
-        .low-stock { color: #e53e3e; font-weight: 800; background: #fff5f5; padding: 4px 10px; border-radius: 6px; border: 1px solid #fed7d7; }
-        .empty-state { text-align: center; padding: 50px; color: #718096; font-style: italic; font-weight: 500; background: #fffaf4; }
+        .low-stock { color: #c22727; font-weight: 800; background: #fff5f5; padding: 4px 10px; border-radius: 6px; border: 1px solid #fed7d7; }
+        .empty-state { text-align: center; padding: 50px; color: #5a6779; font-style: italic; font-weight: 500; background: #fffaf4; }
 
         /* Harmonized Warm Footer with Top Gradient Border Bar */
         .admin-footer { 
@@ -345,7 +428,7 @@ try {
             box-shadow: 0 -4px 20px rgba(255,107,0,0.1); 
         }
         .admin-footer p { margin: 0; font-weight: 500; letter-spacing: 0.3px; }
-        .admin-footer span { color: var(--primary); font-weight: 800; }
+        .admin-footer span { color: #b34200; font-weight: 800; }
         #sec-orders .admin-table th,
 #sec-orders .admin-table td {
     padding: 12px 14px;
@@ -364,7 +447,9 @@ try {
     padding: 7px 11px;
     font-size: 0.8rem;
 }
+        @media (max-width: 480px) { .admin-header { padding: 14px 18px; } }
     </style>
+    <link rel="icon" href="<?= BASE_URL ?>/assets/images/logo.png">
 </head>
 <body class="admin-dashboard-page">
 
@@ -373,7 +458,7 @@ try {
         <img src="<?= BASE_URL ?>/assets/images/logo.png" alt="Smart Serve Logo" style="height: 60px; width: auto;">
     </a>
     <div style="display: flex; align-items: center; gap: 20px;">
-        <span style="font-size: 0.85rem; color: #38a169; font-weight: 800; display: flex; align-items: center; gap: 6px;">
+        <span style="font-size: 0.85rem; color: #23723f; font-weight: 800; display: flex; align-items: center; gap: 6px;">
             <span style="width: 8px; height: 8px; background: #38a169; border-radius: 50%; display: inline-block; box-shadow: 0 0 8px #38a169;"></span> System Online
         </span>
         <a class="btn-secondary-admin" href="<?= BASE_URL ?>/admin/logout.php">Log out ↗</a>
@@ -385,9 +470,9 @@ try {
         <div>
             <div class="eyebrow">OVERVIEW / TODAY</div>
             <h1>Good day, <span class="orange">Admin.</span></h1>
-            <p style="color: #718096; margin: 6px 0 0 0; font-weight: 500;">Here's what's happening in your campus cafeteria today.</p>
+            <p style="color: #5a6779; margin: 6px 0 0 0; font-weight: 500;">Here's what's happening in your campus cafeteria today.</p>
         </div>
-        <div style="display: flex; gap: 12px; align-items: center;">
+        <div style="display: flex; flex-wrap: wrap; gap: 12px; align-items: center;">
             <a class="btn-primary-admin" href="<?= BASE_URL ?>/admin/analytics.php">📊 Analytics</a>
             <a class="btn-primary-admin" href="<?= BASE_URL ?>/admin/payments.php">💳 Payments</a>
             <a class="btn-primary-admin" href="<?= BASE_URL ?>/index.php" target="_blank">View website ↗</a>
@@ -403,11 +488,12 @@ try {
         <article class="admin-stat-card"><span>In progress</span><strong><?= $stats['pending'] ?></strong><small>Pending or preparing</small></article>
         <article class="admin-stat-card"><span>Low stock items</span><strong><?= $stats['low'] ?></strong><small>5 or fewer units left</small></article>
     </div>
-   <div class="admin-section-tabs" id="adminSectionTabs" role="tablist" aria-label="Dashboard sections">
+   <div class="admin-section-tabs" id="adminSectionTabs" role="group" aria-label="Dashboard sections">
     <button type="button" class="admin-sec-tab active" data-section="sec-orders">Recent Orders</button>
     <button type="button" class="admin-sec-tab" data-section="sec-inventory">Menu &amp; Inventory</button>
     <button type="button" class="admin-sec-tab" data-section="sec-waste">Food Waste Records</button>
     <button type="button" class="admin-sec-tab" data-section="sec-rewards">Customer Reward Points</button>
+    <button type="button" class="admin-sec-tab" data-section="sec-reviews">Reviews</button>
 </div>
    <!-- RECENT ORDERS SECTION -->
     <section class="admin-panel admin-tab-panel active" id="sec-orders">
@@ -416,8 +502,13 @@ try {
                 <h2>Recent orders</h2>
                 <p>Update order statuses as kitchen staff process each pickup token.</p>
             </div>
-            <span style="font-weight: 800; color: #744210; font-size: 0.85rem; background: #ffe8cc; padding: 6px 14px; border-radius: 50px;"><?= count($orders) ?> records</span>
+            <span style="font-weight: 800; color: #744210; font-size: 0.85rem; background: #ffe8cc; padding: 6px 14px; border-radius: 50px;"><?= $orderCount ?> <?= $search === '' ? 'orders' : 'found' ?></span>
         </div>
+        <form method="get" style="display:flex; flex-wrap:wrap; gap:10px; padding:16px 30px;">
+            <input type="search" name="q" value="<?= e($search) ?>" placeholder="Search by token, name or email" aria-label="Search orders" style="flex:1 1 220px; min-width:0; padding:10px 14px; border:2px solid #fbd38d; border-radius:8px; font-family:inherit;">
+            <button type="submit" class="small-update">Search</button>
+            <?php if ($search !== ''): ?><a class="btn-secondary-admin" href="<?= BASE_URL ?>/admin/index.php">Clear</a><?php endif; ?>
+        </form>
         <div class="table-scroll">
             <table class="admin-table">
                 <thead>
@@ -437,12 +528,12 @@ try {
                     <?php $lineItems = $orderItemsMap[(int)$o['id']] ?? []; ?>
                     <tr>
                         <td>
-                            <strong style="color: var(--primary); font-size: 1.05rem;"><?= e($o['token_code']) ?></strong><br>
-                            <small style="color: #a0aec0; font-weight: 600;">#<?= (int)$o['id'] ?> · <?= e($o['created_at']) ?></small>
+                            <strong style="color: #b34200; font-size: 1.05rem;"><?= e($o['token_code']) ?></strong><br>
+                            <small style="color: #5a6779; font-weight: 600;">#<?= (int)$o['id'] ?> · <?= e($o['created_at']) ?></small>
                         </td>
                         <td>
                             <strong style="color: var(--dark);"><?= e($o['customer_name']) ?></strong><br>
-                            <small style="color: #a0aec0;"><?= e($o['customer_email']) ?></small>
+                            <small style="color: #5a6779;"><?= e($o['customer_email']) ?></small>
                         </td>
                         <td class="col-items-ordered">
                             <?php if (!empty($lineItems)): ?>
@@ -450,18 +541,19 @@ try {
                                     <?= implode('<br>', $lineItems) ?>
                                 </div>
                             <?php else: ?>
-                                <span style="color: #a0aec0; font-style: italic; font-size: 0.82rem;">No items listed</span>
+                                <span style="color: #5a6779; font-style: italic; font-size: 0.82rem;">No items listed</span>
                             <?php endif; ?>
                         </td>
                         <td><span style="font-weight: 600; color: #4a5568;"><?= e($o['slot_label'] ?? '—') ?></span></td>
                         <td><strong style="color: var(--dark);">Rs. <?= number_format((float)$o['total_amount'], 0) ?></strong></td>
                         <td>
                             <span style="font-weight: 600;"><?= e($o['payment_status']) ?></span><br>
-                            <small style="color: #a0aec0; text-transform: uppercase;"><?= e($o['payment_method']) ?></small>
+                            <small style="color: #5a6779; text-transform: uppercase;"><?= e($o['payment_method']) ?></small>
                         </td>
                         <td><span class="status-pill status-<?= strtolower($o['order_status']) ?>"><?= e($o['order_status']) ?></span></td>
                         <td>
                             <form method="post" class="status-form">
+                                <?= csrf_field() ?>
                                 <input type="hidden" name="order_id" value="<?= (int)$o['id'] ?>">
                                 <select name="order_status" aria-label="Order status">
                                     <?php foreach (['Pending', 'Preparing', 'Ready', 'Completed', 'Uncollected', 'Cancelled'] as $st): ?>
@@ -470,13 +562,27 @@ try {
                                 </select>
                                 <button type="submit" class="small-update">Save</button>
                             </form>
+                            <?php if ($o['payment_method'] === 'Online' && in_array($o['payment_status'], ['Pending', 'Failed'], true) && $o['order_status'] !== 'Cancelled'): ?>
+                            <form method="post" style="margin-top:8px;">
+                                <?= csrf_field() ?>
+                                <input type="hidden" name="cash_order" value="<?= (int)$o['id'] ?>">
+                                <button type="submit" class="small-update">Switch to cash</button>
+                            </form>
+                            <?php endif; ?>
                         </td>
                     </tr>
                     <?php endforeach; ?>
                 </tbody>
             </table>
-            <?php if (!$orders): ?><div class="empty-state">No orders yet. Place a test order from the website.</div><?php endif; ?>
+            <?php if (!$orders): ?><div class="empty-state"><?= $search === '' ? 'No orders yet. Place a test order from the website.' : 'No orders match your search.' ?></div><?php endif; ?>
         </div>
+        <?php if ($pageCount > 1): ?>
+        <nav aria-label="Order pages" style="display:flex; justify-content:center; align-items:center; gap:14px; padding:18px;">
+            <?php if ($page > 1): ?><a class="btn-secondary-admin" href="<?= e(orders_url($search, $page - 1)) ?>">← Newer</a><?php endif; ?>
+            <span style="font-weight:700;">Page <?= $page ?> of <?= $pageCount ?></span>
+            <?php if ($page < $pageCount): ?><a class="btn-secondary-admin" href="<?= e(orders_url($search, $page + 1)) ?>">Older →</a><?php endif; ?>
+        </nav>
+        <?php endif; ?>
     </section>
 
     <!-- MENU & INVENTORY / ADD & EDIT SECTION -->
@@ -492,18 +598,20 @@ try {
         <div class="form-card">
             <h3><?= $editItem ? '✏️ Edit Food Item #' . (int)$editItem['id'] : '+ Add New Food Item' ?></h3>
             <form method="post" enctype="multipart/form-data">
+                <?= csrf_field() ?>
                 <input type="hidden" name="save_item" value="1">
                 <?php if ($editItem): ?>
                     <input type="hidden" name="item_id" value="<?= (int)$editItem['id'] ?>">
+                    <input type="hidden" name="original_stock" value="<?= (int)$editItem['stock_qty'] ?>">
                 <?php endif; ?>
                 <div class="form-row">
                     <div class="form-group">
-                        <label>Item Name *</label>
-                        <input type="text" name="name" value="<?= e($editItem['name'] ?? '') ?>" placeholder="e.g. Crispy Zinger Burger" required>
+                        <label for="itemName">Item Name *</label>
+                        <input type="text" name="name" id="itemName" maxlength="100" value="<?= e($editItem['name'] ?? '') ?>" placeholder="e.g. Crispy Zinger Burger" required>
                     </div>
                     <div class="form-group">
-                        <label>Category</label>
-                        <select name="category_id">
+                        <label for="itemCategory">Category</label>
+                        <select name="category_id" id="itemCategory">
                             <option value="">Uncategorized</option>
                             <?php foreach ($categories as $cat): ?>
                                 <option value="<?= (int)$cat['id'] ?>" <?= ($editItem && $editItem['category_id'] == $cat['id']) ? 'selected' : '' ?>><?= e($cat['name']) ?></option>
@@ -511,18 +619,18 @@ try {
                         </select>
                     </div>
                     <div class="form-group">
-                        <label>Price (Rs.) *</label>
-                        <input type="number" step="0.01" name="price" value="<?= e($editItem['price'] ?? '') ?>" placeholder="e.g. 350" required>
+                        <label for="itemPrice">Price (Rs.) *</label>
+                        <input type="number" id="itemPrice" min="0" max="999999" step="0.01" name="price" value="<?= e($editItem['price'] ?? '') ?>" placeholder="e.g. 350" required>
                     </div>
                     <div class="form-group">
-                        <label>Stock Quantity</label>
-                        <input type="number" name="stock_qty" value="<?= e($editItem['stock_qty'] ?? '15') ?>" placeholder="e.g. 20">
+                        <label for="itemStock">Stock Quantity</label>
+                        <input type="number" id="itemStock" min="0" max="100000" name="stock_qty" value="<?= e($editItem['stock_qty'] ?? '15') ?>" placeholder="e.g. 20">
                     </div>
                     <div class="form-group">
-                        <label>Item Image</label>
-                        <input type="file" name="image" accept="image/*">
+                        <label for="itemImage">Item Image</label>
+                        <input type="file" name="image" id="itemImage" accept="image/*" data-max="<?= e(ini_get('upload_max_filesize')) ?>">
                         <?php if (!empty($editItem['image_url'])): ?>
-                            <small style="display:block; margin-top:6px; color: #718096; font-weight: 600;">Current: <?= e(basename($editItem['image_url'])) ?></small>
+                            <small style="display:block; margin-top:6px; color: #5a6779; font-weight: 600;">Current: <?= e(basename($editItem['image_url'])) ?></small>
                         <?php endif; ?>
                     </div>
                     <div class="form-group" style="display: flex; align-items: flex-end; padding-bottom: 5px;">
@@ -530,6 +638,10 @@ try {
                             <input type="checkbox" name="is_available" value="1" <?= (!$editItem || !empty($editItem['is_available'])) ? 'checked' : '' ?> style="width: 20px; height: 20px; accent-color: var(--primary);"> Available on live menu
                         </label>
                     </div>
+                </div>
+                <div class="form-group" style="margin-top: 15px;">
+                    <label for="itemDescription">Description</label>
+                    <input type="text" name="description" id="itemDescription" maxlength="255" value="<?= e($editItem['description'] ?? '') ?>" placeholder="e.g. Crispy chicken with lettuce and house sauce">
                 </div>
                 <div style="margin-top: 15px; display: flex; gap: 12px;">
                     <button type="submit" class="btn-primary-admin"><?= $editItem ? 'Update Item' : 'Add Item' ?> <span>↗</span></button>
@@ -551,7 +663,7 @@ try {
                         <td>
                             <div style="display: flex; align-items: center;">
                                 <?php if (!empty($it['image_url'])): ?>
-                                    <img src="<?= BASE_URL . '/' . e($it['image_url']) ?>" alt="" class="item-thumb">
+                                    <img src="<?= e(preg_match('#^https?://#i', $it['image_url']) ? $it['image_url'] : BASE_URL . '/' . $it['image_url']) ?>" alt="" class="item-thumb">
                                 <?php else: ?>
                                     <div class="item-thumb" style="background: #fbd38d; display: flex; align-items: center; justify-content: center; font-size: 0.7rem; color: #744210; font-weight: 700;">No img</div>
                                 <?php endif; ?>
@@ -562,13 +674,17 @@ try {
                         <td><strong style="color: var(--dark);">Rs. <?= number_format((float)$it['price'],0) ?></strong></td>
                         <td><span class="<?= (int)$it['stock_qty']<=5?'low-stock':'' ?>" style="font-weight: 700;"><?= (int)$it['stock_qty'] ?> units</span></td>
                         <td>
-                            <span style="font-weight: 800; font-size: 0.85rem; color: <?= (int)$it['is_available'] ? '#38a169' : '#e53e3e' ?>;">
+                            <span style="font-weight: 800; font-size: 0.85rem; color: <?= (int)$it['is_available'] ? '#23723f' : '#c22727' ?>;">
                                 <?= (int)$it['is_available'] ? '● Available' : '○ Hidden' ?>
                             </span>
                         </td>
                         <td>
-                            <a href="index.php?action=edit_item&id=<?= (int)$it['id'] ?>" class="btn-secondary-admin" style="background: #fffaf0; color: #dd6b20; border: 1px solid #feebc8; margin-right: 6px; padding: 8px 14px;">Edit</a>
-                            <a href="index.php?action=delete_item&id=<?= (int)$it['id'] ?>" class="btn-danger-admin" onclick="return confirm('Are you sure you want to delete this food item?');">Delete</a>
+                            <a href="index.php?action=edit_item&id=<?= (int)$it['id'] ?>" class="btn-secondary-admin" style="background: #fffaf0; color: #a8480a; border: 1px solid #feebc8; margin-right: 6px; padding: 8px 14px;">Edit</a>
+                            <form method="post" style="display:inline;" onsubmit="return confirm('Are you sure you want to delete this food item?');">
+                                <?= csrf_field() ?>
+                                <input type="hidden" name="delete_item" value="<?= (int)$it['id'] ?>">
+                                <button type="submit" class="btn-danger-admin" style="font-family:inherit; cursor:pointer;">Delete</button>
+                            </form>
                         </td>
                     </tr>
                     <?php endforeach; ?>
@@ -642,6 +758,7 @@ try {
                         <th>Customer Name</th>
                         <th>Email</th>
                         <th>Available Points</th>
+                        <th>Password</th>
                     </tr>
                 </thead>
                 <tbody>
@@ -649,17 +766,57 @@ try {
                         <?php foreach ($studentsList as $student): ?>
                         <tr>
                             <td><strong style="color: var(--dark);"><?= htmlspecialchars($student['full_name'] ?? '') ?></strong></td>
-                            <td><span style="color: #718096; font-weight: 600;"><?= htmlspecialchars($student['email'] ?? '') ?></span></td>
-                            <td><span style="font-weight: 800; color: var(--primary); background: #ffe8cc; padding: 6px 12px; border-radius: 50px; display: inline-block;"><?= (int)($student['rewards_points'] ?? 0) ?> Points</span></td>
+                            <td><span style="color: #5a6779; font-weight: 600;"><?= htmlspecialchars($student['email'] ?? '') ?></span></td>
+                            <td><span style="font-weight: 800; color: #b34200; background: #ffe8cc; padding: 6px 12px; border-radius: 50px; display: inline-block;"><?= (int)($student['rewards_points'] ?? 0) ?> Points</span></td>
+                            <td>
+                                <form method="post" onsubmit="return confirm('Reset this password? Check the customer\'s ID first.');">
+                                    <?= csrf_field() ?>
+                                    <input type="hidden" name="reset_customer" value="<?= (int)$student['id'] ?>">
+                                    <button type="submit" class="small-update">Reset</button>
+                                </form>
+                            </td>
                         </tr>
                         <?php endforeach; ?>
                     <?php else: ?>
                         <tr>
-                            <td colspan="3" class="empty-state">No student reward records found in the database.</td>
+                            <td colspan="4" class="empty-state">No student reward records found in the database.</td>
                         </tr>
                     <?php endif; ?>
                 </tbody>
             </table>
+        </div>
+    </section>
+
+    <!-- REVIEWS SECTION -->
+    <section class="admin-panel admin-tab-panel" id="sec-reviews">
+        <div class="admin-panel-heading">
+            <div>
+                <h2>Customer Reviews</h2>
+                <p>The latest 100 reviews. Deleted reviews disappear from the public page.</p>
+            </div>
+        </div>
+        <div class="table-scroll">
+            <table class="admin-table">
+                <thead><tr><th>Customer</th><th>Rating</th><th>Review</th><th>Date</th><th>Action</th></tr></thead>
+                <tbody>
+                    <?php foreach ($reviews as $review): ?>
+                    <tr>
+                        <td><strong><?= e($review['customer_name']) ?></strong></td>
+                        <td><?= (int)$review['rating'] ?> ★</td>
+                        <td style="max-width:420px; word-break:break-word;"><?= e($review['comments']) ?></td>
+                        <td><small><?= e($review['created_at']) ?></small></td>
+                        <td>
+                            <form method="post" onsubmit="return confirm('Delete this review?');">
+                                <?= csrf_field() ?>
+                                <input type="hidden" name="delete_review" value="<?= (int)$review['id'] ?>">
+                                <button type="submit" class="btn-danger-admin" style="font-family:inherit; cursor:pointer;">Delete</button>
+                            </form>
+                        </td>
+                    </tr>
+                    <?php endforeach; ?>
+                </tbody>
+            </table>
+            <?php if (!$reviews): ?><div class="empty-state">No reviews yet.</div><?php endif; ?>
         </div>
     </section>
 
@@ -718,7 +875,7 @@ try {
                 <span class="footer-step-number">03</span>
                 <p>Collect your order on time</p>
             </div>
-            <a href="#menu" class="footer-order-btn">
+            <a href="<?= BASE_URL ?>/index.php#menu" class="footer-order-btn">
                 Order Now <span aria-hidden="true">↗</span>
             </a>
         </div>
@@ -733,10 +890,20 @@ try {
             <span class="footer-tagline-icon" aria-hidden="true">◇</span>
             Designed for smarter campus dining.
         </p>
-        <a href="#home" class="footer-top" aria-label="Back to top">↑</a>
+        <a href="#top" class="footer-top" aria-label="Back to top">↑</a>
     </div>
 </footer>
 <script>
+// Stop oversized images before they are sent; some servers reject them without a useful message
+document.getElementById('itemImage').addEventListener('change', function () {
+    const units = { K: 1024, M: 1024 ** 2, G: 1024 ** 3 };
+    const limit = this.dataset.max;
+    const maxBytes = parseInt(limit, 10) * (units[limit.slice(-1).toUpperCase()] || 1);
+    const tooBig = this.files.length > 0 && this.files[0].size > maxBytes;
+    this.setCustomValidity(tooBig ? `This image is too large. Please choose one under ${limit}B.` : '');
+    this.reportValidity();
+});
+
 (function () {
     const tabs = document.querySelectorAll('.admin-sec-tab');
     const panels = document.querySelectorAll('.admin-tab-panel');
@@ -757,6 +924,10 @@ try {
             });
         });
     });
+
+    <?php if ($editItem): ?>// "Edit" reloads the page, so open the tab that holds the form
+    document.querySelector('[data-section="sec-inventory"]').click();<?php endif; ?>
+
 })();
 </script>
 <?php require_once dirname(__DIR__) . '/includes/toast.php'; ?>

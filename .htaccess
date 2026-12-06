@@ -1,0 +1,9 @@
+# Private files: hidden files (.git), database dumps, command-line tools, includes and notes.
+# tools/router.php applies the same rules for PHP's built-in server.
+Options -Indexes
+# Look-alike letters, and Windows short names, streams and trailing dots, can also reach a blocked file
+RedirectMatch 404 "[^\x20-\x7E]"
+RedirectMatch 404 "[~:]|[. ](/|$)"
+RedirectMatch 404 "(?i)/\."
+RedirectMatch 404 "(?i)/(database|tools|includes)(/|$)"
+RedirectMatch 404 "(?i)\.(sql|md|txt|log|ini|bak)(/|$)"

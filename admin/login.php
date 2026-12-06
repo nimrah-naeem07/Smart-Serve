@@ -9,13 +9,24 @@ if (isset($_SESSION['admin_logged_in']) && $_SESSION['admin_logged_in'] === true
 
 $error = '';
 if ($_SERVER['REQUEST_METHOD'] === 'POST') {
+    csrf_check();
     $username = trim($_POST['username'] ?? '');
     $password = $_POST['password'] ?? '';
 
-    // Default Smart Serve admin credentials or database lookup
-    if ($username === 'admin' && $password === 'admin123') {
+    // Admin accounts are created with: php tools/create_admin.php
+    $allowed = login_attempt_allowed($pdo, 'admin', $username);
+    $stmt = $pdo->prepare('SELECT username, password_hash, session_version FROM admins WHERE username = ?');
+    $stmt->execute([$username]);
+    $admin = $stmt->fetch();
+
+    if (!$allowed) {
+        $error = LOGIN_LOCKED_MESSAGE;
+    } elseif ($admin && password_verify($password, $admin['password_hash'])) {
+        clear_login_attempts($pdo, 'admin', $username);
+        session_regenerate_id(true);
         $_SESSION['admin_logged_in'] = true;
-        $_SESSION['admin_user'] = $username;
+        $_SESSION['admin_user'] = $admin['username'];
+        $_SESSION['admin_version'] = (int)$admin['session_version'];
         $_SESSION['toast_message'] = 'Admin logged in successfully!';
           $_SESSION['toast_type'] = 'success';
         header('Location: index.php');
@@ -73,7 +84,7 @@ $loggedInName = $_SESSION['customer_name'] ?? $_SESSION['user_name'] ?? '';
         .role-switcher p {
             font-size: 11px;
             font-weight: 700;
-            color: #858078;
+            color: #69655e;
             margin-bottom: 12px;
         }
         .role-buttons {
@@ -98,11 +109,11 @@ $loggedInName = $_SESSION['customer_name'] ?? $_SESSION['user_name'] ?? '';
         }
         .role-btn:hover {
             background: #f3f1ec;
-            color: var(--orange);
+            color: #b34200;
         }
         /* Navigation Links Hover Effect */
 .nav-links a:not(.btn-primary):hover {
-    color: #ff6b00 !important;
+    color: #b34200 !important;
     transform: translateY(-1px);
     transition: color 0.25s ease, transform 0.25s ease;
 }
@@ -120,9 +131,9 @@ $loggedInName = $_SESSION['customer_name'] ?? $_SESSION['user_name'] ?? '';
   <a class="brand" href="<?= BASE_URL ?>/index.php" style="display: flex !important; align-items: center !important; text-decoration: none !important;">
     <img src="<?= BASE_URL ?>/assets/images/logo.png" alt="Smart Serve Logo" style="height: 60px; width: auto;">
   </a>
-  <link rel="icon" href="logo.png">
+  <link rel="icon" href="<?= BASE_URL ?>/assets/images/logo.png">
   <button class="menu-toggle" id="menuToggle" aria-label="Toggle Menu">☰</button>
-   <nav class="nav-links" id="navLinks" style="display: flex !important; align-items: left !important; gap: 28px !important;">
+   <nav class="nav-links" id="navLinks" style="align-items: left !important; gap: 28px !important;">
    <a href="<?= BASE_URL ?>/index.php" class="nav-item">Home</a>
    <a href="<?= BASE_URL ?>/index.php#menu" class="nav-item" data-target="menu">Menu</a>
     <a href="<?= BASE_URL ?>/order track/track_order.php" class="nav-item">Track Order</a>
@@ -153,6 +164,7 @@ $loggedInName = $_SESSION['customer_name'] ?? $_SESSION['user_name'] ?? '';
         <?php endif; ?>
 
         <form method="POST">
+            <?= csrf_field() ?>
             <label class="auth-field">
                 Admin Username
                 <input type="text" name="username" placeholder="admin" required>
@@ -169,7 +181,7 @@ $loggedInName = $_SESSION['customer_name'] ?? $_SESSION['user_name'] ?? '';
         <div class="role-switcher">
             <p>Switch portal or return home:</p>
             <div class="role-buttons">
-                <span class="role-btn" style="color:var(--orange); background:var(--soft-orange);">
+                <span class="role-btn" style="color:#b34200; background:var(--soft-orange);">
                     🏛️ Admin
                 </span>
                 <a href="<?= BASE_URL ?>/customer_auth.php" class="role-btn">
@@ -234,7 +246,7 @@ $loggedInName = $_SESSION['customer_name'] ?? $_SESSION['user_name'] ?? '';
                 <span class="footer-step-number">03</span>
                 <p>Collect your order on time</p>
             </div>
-            <a href="#menu" class="footer-order-btn">
+            <a href="<?= BASE_URL ?>/index.php#menu" class="footer-order-btn">
                 Order Now <span aria-hidden="true">↗</span>
             </a>
         </div>
@@ -249,7 +261,7 @@ $loggedInName = $_SESSION['customer_name'] ?? $_SESSION['user_name'] ?? '';
             <span class="footer-tagline-icon" aria-hidden="true">◇</span>
             Designed for smarter campus dining.
         </p>
-        <a href="#home" class="footer-top" aria-label="Back to top">↑</a>
+        <a href="#top" class="footer-top" aria-label="Back to top">↑</a>
     </div>
 </footer>
 

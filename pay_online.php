@@ -2,6 +2,11 @@
 // Smart Serve - DEMO Payment Gateway (simulated, no real money)
 require_once __DIR__ . '/config.php';
 
+if (!DEMO_PAYMENTS) {
+    http_response_code(503);
+    exit('Online payment is not available. Please pay at pickup.');
+}
+
 if (!isset($_SESSION['customer_id'])) {
     header('Location: ' . BASE_URL . '/customer_auth.php');
     exit;
@@ -25,6 +30,7 @@ if (isset($_SESSION[$pendingKey]) && $canPay) $step = 'otp';
 const DEMO_OTP = '123456';
 
 if ($_SERVER['REQUEST_METHOD'] === 'POST' && $canPay) {
+    csrf_check();
     $action = $_POST['action'] ?? '';
 
     if ($action === 'pay') {
@@ -66,6 +72,14 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && $canPay) {
 
                 $tid = 'DEMO' . strtoupper(bin2hex(random_bytes(5)));
                 $pdo->beginTransaction();
+                // Check again with the order locked: it may have been paid or cancelled since the page loaded
+                $lock = $pdo->prepare("SELECT payment_method, payment_status, order_status FROM customer_orders WHERE id = ? FOR UPDATE");
+                $lock->execute([(int)$order['id']]);
+                $current = $lock->fetch();
+                if (!$current || $current['payment_method'] !== 'Online' || $current['order_status'] === 'Cancelled'
+                    || !in_array($current['payment_status'], ['Pending', 'Failed'], true)) {
+                    throw new RuntimeException('Order can no longer be paid.');
+                }
                 $pdo->prepare("INSERT INTO payments (order_id, account_id, amount, transaction_ref, proof_path, status, verified_at, verified_by)
                                VALUES (?,?,?,?,?, 'Verified', NOW(), 'Demo Gateway')")
                     ->execute([(int)$order['id'], $accId ?: null, $order['total_amount'], $tid, $pend['ref']]);
@@ -76,7 +90,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && $canPay) {
                 exit;
             } catch (Throwable $e) {
                 if ($pdo->inTransaction()) $pdo->rollBack();
-                $error = 'Payment failed. Please try again.';
+                $error = 'Payment failed. Please refresh the page to see the latest order status.';
             }
         }
     }
@@ -144,7 +158,7 @@ body.pay-online-page{
 .top strong{font-family:'Manrope',sans-serif;font-size:1.1rem;font-weight:800;color:#1a1a1a}
 .badge{
     background:#fff0e5;
-    color:#ff6b00;
+    color:#b34200;
     border:1px solid #fbd38d;
     font-size:.72rem;
     font-weight:800;
@@ -152,7 +166,7 @@ body.pay-online-page{
     padding:4px 11px;
     border-radius:50px;
 }
-.amount{font-family:'Manrope',sans-serif;font-size:2.1rem;font-weight:800;color:#ff6b00;margin:4px 0;letter-spacing:-0.6px}
+.amount{font-family:'Manrope',sans-serif;font-size:2.1rem;font-weight:800;color:#b34200;margin:4px 0;letter-spacing:-0.6px}
 .token-line{color:#6b6861;font-size:.9rem;font-weight:500}
 .token-line strong{color:#1a1a1a}
 .tabs{display:flex;gap:8px;margin:18px 0}
@@ -169,8 +183,8 @@ body.pay-online-page{
     font-size:.85rem;
     transition:all .2s ease;
 }
-.tab:hover{border-color:#fbd38d;color:#ff6b00}
-.tab.on{border-color:#ff6b00;background:#fff0e5;color:#ff6b00}
+.tab:hover{border-color:#fbd38d;color:#b34200}
+.tab.on{border-color:#ff6b00;background:#fff0e5;color:#b34200}
 input[type=text],input[type=tel]{
     width:100%;
     padding:12px 14px;
@@ -192,7 +206,7 @@ input[type=text]:focus,input[type=tel]:focus{
 .row{display:flex;gap:10px}.row>div{flex:1}
 label{display:block;font-size:.78rem;font-weight:800;color:#5e5a54;letter-spacing:.2px}
 .btn{
-    background:linear-gradient(135deg,#ff6b00 0%,#ff8e3c 100%);
+    background:linear-gradient(135deg, #b84500 0%, #c74e00 100%);
     color:#fff;
     border:0;
     padding:13px 18px;
@@ -218,9 +232,9 @@ label{display:block;font-size:.78rem;font-weight:800;color:#5e5a54;letter-spacin
 .err{background:#fff5f5;color:#9b2c2c;border:1px solid #fed7d7}
 .ok{background:#f0fff4;color:#276749;border:1px solid #c6f6d5}
 .hint{background:#fffaf4;color:#744210;border:1px solid #fbd38d;font-size:.86rem}
-.demo{font-size:.76rem;color:#718096;text-align:center;margin-top:14px}
+.demo{font-size:.76rem;color:#5a6779;text-align:center;margin-top:14px}
 .check{font-size:3rem;text-align:center;margin-top:6px}
-.track-link{display:inline-block;margin-top:6px;color:#ff6b00;font-weight:800;text-decoration:none}
+.track-link{display:inline-block;margin-top:6px;color:#b34200;font-weight:800;text-decoration:none}
 .track-link:hover{text-decoration:underline}
 .hide{display:none}
 #overlay{
@@ -238,7 +252,7 @@ label{display:block;font-size:.78rem;font-weight:800;color:#5e5a54;letter-spacin
 }
 .spin{width:44px;height:44px;border:5px solid #ffe2cc;border-top-color:#ff6b00;border-radius:50%;animation:s 1s linear infinite;margin-bottom:12px}
 @keyframes s{to{transform:rotate(360deg)}}
-.nav-links a:not(.btn-primary):hover{color:#ff6b00 !important;transform:translateY(-1px);transition:color .25s ease,transform .25s ease}
+.nav-links a:not(.btn-primary):hover{color:#b34200 !important;transform:translateY(-1px);transition:color .25s ease,transform .25s ease}
 .nav-links a.btn-primary:hover{color:#ffffff !important;opacity:.9;transform:translateY(-1px);transition:opacity .25s ease,transform .25s ease}
 </style></head>
 <!-- NAVBAR -->
@@ -246,9 +260,9 @@ label{display:block;font-size:.78rem;font-weight:800;color:#5e5a54;letter-spacin
   <a class="brand" href="<?= BASE_URL ?>/index.php" style="display: flex !important; align-items: center !important; text-decoration: none !important;">
     <img src="<?= BASE_URL ?>/assets/images/logo.png" alt="Smart Serve Logo" style="height: 60px; width: auto;">
   </a>
-  <link rel="icon" href="logo.png">
+  <link rel="icon" href="<?= BASE_URL ?>/assets/images/logo.png">
   <button class="menu-toggle" id="menuToggle" aria-label="Toggle Menu">☰</button>
-  <nav class="nav-links" id="navLinks" style="display: flex !important; align-items: left !important; gap: 28px !important;">
+  <nav class="nav-links" id="navLinks" style="align-items: left !important; gap: 28px !important;">
    <a href="<?= BASE_URL ?>/index.php" class="nav-item">Home</a>
    <a href="<?= BASE_URL ?>/index.php#menu" class="nav-item" data-target="menu">Menu</a>
     <a href="<?= BASE_URL ?>/order track/track_order.php" class="nav-item">Track Order</a>
@@ -284,17 +298,19 @@ label{display:block;font-size:.78rem;font-weight:800;color:#5e5a54;letter-spacin
 <?php elseif ($step === 'otp'): ?>
   <div class="msg hint">An OTP has been sent to your number.<br><strong>Demo OTP: <?= DEMO_OTP ?></strong></div>
   <form method="post">
+    <?= csrf_field() ?>
     <input type="hidden" name="token" value="<?= e($token) ?>">
     <input type="hidden" name="action" value="otp">
     <label>Enter OTP</label>
     <input type="text" name="otp" maxlength="6" inputmode="numeric" placeholder="6-digit OTP" required autofocus>
     <button class="btn" type="submit">Confirm Payment</button>
   </form>
-  <form method="post"><input type="hidden" name="token" value="<?= e($token) ?>"><input type="hidden" name="action" value="cancel">
+  <form method="post"><?= csrf_field() ?><input type="hidden" name="token" value="<?= e($token) ?>"><input type="hidden" name="action" value="cancel">
     <button class="btn gray" type="submit">Go back</button></form>
 
 <?php else: ?>
   <form method="post" id="payForm">
+    <?= csrf_field() ?>
     <input type="hidden" name="token" value="<?= e($token) ?>">
     <input type="hidden" name="action" value="pay">
     <input type="hidden" name="method" id="method" value="JazzCash">
@@ -373,7 +389,7 @@ label{display:block;font-size:.78rem;font-weight:800;color:#5e5a54;letter-spacin
                 <span class="footer-step-number">03</span>
                 <p>Collect your order on time</p>
             </div>
-            <a href="#menu" class="footer-order-btn">
+            <a href="<?= BASE_URL ?>/index.php#menu" class="footer-order-btn">
                 Order Now <span aria-hidden="true">↗</span>
             </a>
         </div>
@@ -388,7 +404,7 @@ label{display:block;font-size:.78rem;font-weight:800;color:#5e5a54;letter-spacin
             <span class="footer-tagline-icon" aria-hidden="true">◇</span>
             Designed for smarter campus dining.
         </p>
-        <a href="#home" class="footer-top" aria-label="Back to top">↑</a>
+        <a href="#top" class="footer-top" aria-label="Back to top">↑</a>
     </div>
 </footer>
 

@@ -3,12 +3,33 @@ USE smart_servedb;
 
 
 -- Tracks reward points automatically by Customer Email 
-CREATE TABLE IF NOT EXISTS customer(
+CREATE TABLE IF NOT EXISTS customer_rewards (
     id INT AUTO_INCREMENT PRIMARY KEY,
     customer_name VARCHAR(100) NOT NULL,
     email VARCHAR(120) NOT NULL UNIQUE,
     rewards_points INT NOT NULL DEFAULT 0,
+    session_version INT NOT NULL DEFAULT 0, -- goes up when the password changes
     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+);
+
+-- Admin logins. Add one with: php tools/create_admin.php
+CREATE TABLE IF NOT EXISTS admins (
+    id INT AUTO_INCREMENT PRIMARY KEY,
+    username VARCHAR(60) NOT NULL UNIQUE,
+    password_hash VARCHAR(255) NOT NULL,
+    session_version INT NOT NULL DEFAULT 0,
+    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+);
+
+-- Recent failed logins, used to slow down password guessing
+CREATE TABLE IF NOT EXISTS login_attempts (
+    id INT AUTO_INCREMENT PRIMARY KEY,
+    scope VARCHAR(20) NOT NULL,
+    account VARCHAR(120) NOT NULL,
+    ip VARCHAR(45) NOT NULL,
+    attempted_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    INDEX (ip, attempted_at),
+    INDEX (attempted_at)
 );
 
 CREATE TABLE IF NOT EXISTS categories (
@@ -45,7 +66,11 @@ CREATE TABLE IF NOT EXISTS customer_orders (
     customer_email VARCHAR(120) NOT NULL,
     token_code VARCHAR(20) NOT NULL UNIQUE,
     pickup_slot_id INT NULL,
-    total_amount DECIMAL(10,2) NOT NULL DEFAULT 0,
+    total_amount DECIMAL(10,2) NOT NULL DEFAULT 0, -- after discount
+    discount_amount DECIMAL(10,2) NOT NULL DEFAULT 0,
+    points_used INT NOT NULL DEFAULT 0,
+    points_earned INT NOT NULL DEFAULT 0,
+    points_legacy TINYINT(1) NOT NULL DEFAULT 0, -- got its points when placed, before points_earned existed
     payment_method ENUM('Cash','Online') NOT NULL DEFAULT 'Cash',
     payment_status ENUM('Pending','Paid','Failed') NOT NULL DEFAULT 'Pending',
     order_status ENUM('Pending','Preparing','Ready','Completed','Cancelled') NOT NULL DEFAULT 'Pending',
@@ -72,10 +97,16 @@ CREATE TABLE IF NOT EXISTS order_details (
 
 CREATE TABLE IF NOT EXISTS feedback (
     id INT AUTO_INCREMENT PRIMARY KEY,
+    customer_id INT NULL,
+    order_id INT NULL UNIQUE,
     customer_name VARCHAR(100) NOT NULL,
     rating TINYINT NOT NULL,
     comments VARCHAR(500) DEFAULT '',
-    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+    likes INT NOT NULL DEFAULT 0,
+    dislikes INT NOT NULL DEFAULT 0,
+    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    FOREIGN KEY (customer_id) REFERENCES customer_rewards(id) ON DELETE SET NULL,
+    FOREIGN KEY (order_id) REFERENCES customer_orders(id) ON DELETE SET NULL
 );
 -- Food Waste Records Table
 CREATE TABLE IF NOT EXISTS food_waste (
@@ -91,7 +122,7 @@ CREATE TABLE IF NOT EXISTS food_waste (
 );
 
 CREATE TABLE `payments` (
-  `id` int(11) NOT NULL,
+  `id` int(11) NOT NULL AUTO_INCREMENT PRIMARY KEY,
   `order_id` int(11) NOT NULL,
   `account_id` int(11) DEFAULT NULL,
   `amount` decimal(10,2) NOT NULL,
@@ -105,7 +136,7 @@ CREATE TABLE `payments` (
 ) ;
 
 CREATE TABLE `payment_accounts` (
-  `id` int(11) NOT NULL,
+  `id` int(11) NOT NULL AUTO_INCREMENT PRIMARY KEY,
   `provider_name` varchar(60) NOT NULL,
   `account_title` varchar(100) NOT NULL,
   `account_number` varchar(40) NOT NULL,

@@ -8,6 +8,8 @@ $rows = $pdo->query("SELECT p.*, o.token_code, o.customer_name, o.customer_email
                      LEFT JOIN payment_accounts a ON a.id = p.account_id
                      ORDER BY p.submitted_at DESC")->fetchAll();
 ?>
+<!DOCTYPE html>
+<html lang="en">
 <head>
 <meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Payments | <?= APP_NAME ?></title>
@@ -71,7 +73,7 @@ body.admin-payments-page {
 .btn-secondary-admin:hover {
     background: #ffe8cc;
     border-color: var(--primary);
-    color: var(--primary);
+    color: #b34200;
 }
 .admin-main-wrap {
     max-width: 1280px;
@@ -92,7 +94,7 @@ body.admin-payments-page {
 .dashboard-title-row .eyebrow {
     font-size: 0.75rem;
     font-weight: 800;
-    color: var(--primary);
+    color: #b34200;
     letter-spacing: 1.5px;
     text-transform: uppercase;
 }
@@ -104,7 +106,7 @@ body.admin-payments-page {
     letter-spacing: -0.5px;
 }
 .dashboard-title-row h1 span {
-    color: var(--primary);
+    color: #b34200;
 }
 .admin-panel {
     background: var(--peach-bg);
@@ -132,7 +134,7 @@ body.admin-payments-page {
 .admin-panel-heading p {
     margin: 4px 0 0 0;
     font-size: 0.88rem;
-    color: #718096;
+    color: #5a6779;
 }
 .record-pill {
     font-weight: 800;
@@ -173,7 +175,7 @@ tr:hover td {
     background: #ffe8cc;
 }
 .token-code {
-    color: var(--primary);
+    color: #b34200;
     font-size: 1rem;
     font-weight: 800;
 }
@@ -214,11 +216,12 @@ tr:hover td {
 .empty-state {
     text-align: center;
     padding: 45px 24px;
-    color: #718096;
+    color: #5a6779;
     font-weight: 600;
     background: #fffaf4;
 }
 </style>
+    <link rel="icon" href="<?= BASE_URL ?>/assets/images/logo.png">
 </head>
 <body class="admin-payments-page">
 
@@ -259,11 +262,11 @@ tr:hover td {
                 <tr>
                   <td>
                     <strong class="token-code"><?= e($r['token_code']) ?></strong><br>
-                    <small style="color: #718096; font-weight: 600;"><?= e($r['submitted_at']) ?></small>
+                    <small style="color: #5a6779; font-weight: 600;"><?= e($r['submitted_at']) ?></small>
                   </td>
                   <td>
                     <strong style="color: #1a1a1a;"><?= e($r['customer_name']) ?></strong><br>
-                    <small style="color: #718096;"><?= e($r['customer_email']) ?></small>
+                    <small style="color: #5a6779;"><?= e($r['customer_email']) ?></small>
                   </td>
                   <td><strong style="color: #1a1a1a;">Rs. <?= number_format((float)$r['amount'], 0) ?></strong></td>
                   <td><span style="font-weight: 600; color: #2d3748;"><?= e($via) ?></span></td>
@@ -272,7 +275,7 @@ tr:hover td {
                    <?php if ($r['payment_status'] === 'Refunded'): ?>
                       <span class="pill refund">Refunded Rs. <?= number_format((float)$r['refund_amount'], 0) ?></span>
                       <?php if ((float)$r['refund_amount'] < (float)$r['amount']): ?>
-                        <br><small style="color: #718096; font-weight: 600;">Cancellation fee: Rs. <?= number_format((float)$r['amount'] - (float)$r['refund_amount'], 0) ?></small>
+                        <br><small style="color: #5a6779; font-weight: 600;">Cancellation fee: Rs. <?= number_format((float)$r['amount'] - (float)$r['refund_amount'], 0) ?></small>
                       <?php endif; ?>
                     <?php elseif ($r['order_status'] === 'Cancelled'): ?>
                       <span class="pill cancel">Order cancelled</span>
@@ -338,7 +341,7 @@ tr:hover td {
                 <span class="footer-step-number">03</span>
                 <p>Collect your order on time</p>
             </div>
-            <a href="#menu" class="footer-order-btn">
+            <a href="<?= BASE_URL ?>/index.php#menu" class="footer-order-btn">
                 Order Now <span aria-hidden="true">↗</span>
             </a>
         </div>
@@ -353,7 +356,7 @@ tr:hover td {
             <span class="footer-tagline-icon" aria-hidden="true">◇</span>
             Designed for smarter campus dining.
         </p>
-        <a href="#home" class="footer-top" aria-label="Back to top">↑</a>
+        <a href="#top" class="footer-top" aria-label="Back to top">↑</a>
     </div>
 </footer>
 

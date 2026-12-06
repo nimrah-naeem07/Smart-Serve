@@ -4,7 +4,8 @@ require_once __DIR__ . '/config.php';
 $loggedInName = $_SESSION['customer_name'] ?? $_SESSION['user_name'] ?? '';
 
 $redirect = $_GET['redirect'] ?? $_POST['redirect'] ?? 'customer_dashboard.php';
-if (preg_match('#^https?://#i', $redirect)) {
+// Only allow pages of this site, e.g. feedback.php or /smart_serve/index.php#menu
+if (!is_string($redirect) || !preg_match('~^(?:' . preg_quote(BASE_URL, '~') . '/)?[A-Za-z0-9_-]+\.php(?:[?#][^\\\\\r\n]*)?$~D', $redirect)) {
     $redirect = 'customer_dashboard.php';
 }
 
@@ -17,6 +18,7 @@ $error = '';
 $mode = $_POST['action'] ?? 'login';
 
 if ($_SERVER['REQUEST_METHOD'] === 'POST') {
+    csrf_check();
     $email = trim($_POST['email'] ?? '');
     $password = $_POST['password'] ?? '';
 
@@ -24,6 +26,10 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         $name = trim($_POST['name'] ?? '');
         if (!$name || !filter_var($email, FILTER_VALIDATE_EMAIL) || strlen($password) < 6) {
             $error = 'Please enter your name, valid email, and a password (min 6 chars).';
+        } elseif (mb_strlen($name) > 100 || mb_strlen($email) > 120) {
+            $error = 'Please use a name of up to 100 characters and an email of up to 120.';
+        } elseif (!login_attempt_allowed($pdo, 'signup', $email)) {
+            $error = 'Too many sign-up attempts. Please wait ' . LOGIN_WINDOW_MINUTES . ' minutes and try again.';
         } else {
             $stmt = $pdo->prepare("SELECT id, password FROM customer_rewards WHERE email = ?");
             $stmt->execute([$email]);
@@ -32,21 +38,15 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             $hashed = password_hash($password, PASSWORD_DEFAULT);
 
             if ($existing) {
-                if (!empty($existing['password'])) {
-                    $error = 'An account with this email already exists. Please log in.';
-                } else {
-                    $upd = $pdo->prepare("UPDATE customer_rewards SET customer_name = ?, password = ? WHERE id = ?");
-                    $upd->execute([$name, $hashed, $existing['id']]);
-                    $_SESSION['customer_id'] = $existing['id'];
-                    $_SESSION['customer_name'] = $name;
-                    $_SESSION['customer_email'] = $email;
-                    header('Location: ' . $redirect);
-                    exit;
-                }
+                // Never let a sign-up take over an existing account, even one without a password
+                $error = 'An account with this email already exists. Please log in, or ask cafeteria staff to reset your password.';
             } else {
                 $ins = $pdo->prepare("INSERT INTO customer_rewards (customer_name, email, password, rewards_points) VALUES (?, ?, ?, 10)");
                 $ins->execute([$name, $email, $hashed]);
-                $_SESSION['customer_id'] = $pdo->lastInsertId();
+                $newCustomerId = $pdo->lastInsertId();
+                session_regenerate_id(true);
+                $_SESSION['customer_id'] = $newCustomerId;
+                $_SESSION['customer_version'] = 0;
                 $_SESSION['customer_name'] = $name;
                 $_SESSION['customer_email'] = $email;
                $_SESSION['toast_message'] = 'Account created successfully!';
@@ -55,13 +55,18 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 exit;
             }
         }
+    } elseif ($mode === 'login' && !login_attempt_allowed($pdo, 'customer', $email)) {
+        $error = LOGIN_LOCKED_MESSAGE;
     } elseif ($mode === 'login') {
         $stmt = $pdo->prepare("SELECT * FROM customer_rewards WHERE email = ?");
         $stmt->execute([$email]);
         $user = $stmt->fetch(PDO::FETCH_ASSOC);
 
         if ($user && !empty($user['password']) && password_verify($password, $user['password'])) {
+            clear_login_attempts($pdo, 'customer', $email);
+            session_regenerate_id(true);
             $_SESSION['customer_id'] = $user['id'];
+            $_SESSION['customer_version'] = (int)$user['session_version'];
             $_SESSION['customer_name'] = $user['customer_name'];
             $_SESSION['customer_email'] = $user['email'];
             $_SESSION['toast_message'] = 'Logged in successfully!';
@@ -69,7 +74,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             header('Location: ' . $redirect);
             exit;
         } else {
-            $error = 'Invalid email or password. If you ordered before without an account, please Sign Up first.';
+            $error = 'Invalid email or password. If you cannot get in, ask cafeteria staff to reset your password.';
         }
     }
 }
@@ -180,7 +185,7 @@ $authRedirectUrl = BASE_URL . '/customer_auth.php?redirect=' . urlencode(BASE_UR
         .role-switcher p {
             font-size: 11px;
             font-weight: 700;
-            color: #858078;
+            color: #69655e;
             margin-bottom: 12px;
         }
         .role-buttons {
@@ -205,11 +210,11 @@ $authRedirectUrl = BASE_URL . '/customer_auth.php?redirect=' . urlencode(BASE_UR
         }
         .role-btn:hover {
             background: #f3f1ec;
-            color: var(--orange);
+            color: #b34200;
         }
         /* Navigation Links Hover Effect */
 .nav-links a:not(.btn-primary):hover {
-    color: #ff6b00 !important;
+    color: #b34200 !important;
     transform: translateY(-1px);
     transition: color 0.25s ease, transform 0.25s ease;
 }
@@ -229,9 +234,9 @@ $authRedirectUrl = BASE_URL . '/customer_auth.php?redirect=' . urlencode(BASE_UR
   <a class="brand" href="<?= BASE_URL ?>/index.php" style="display: flex !important; align-items: center !important; text-decoration: none !important;">
     <img src="<?= BASE_URL ?>/assets/images/logo.png" alt="Smart Serve Logo" style="height: 60px; width: auto;">
   </a>
-  <link rel="icon" href="logo.png">
+  <link rel="icon" href="<?= BASE_URL ?>/assets/images/logo.png">
   <button class="menu-toggle" id="menuToggle" aria-label="Toggle Menu">☰</button>
-  <nav class="nav-links" id="navLinks" style="display: flex !important; align-items: left !important; gap: 28px !important;">
+  <nav class="nav-links" id="navLinks" style="align-items: left !important; gap: 28px !important;">
    <a href="<?= BASE_URL ?>/index.php" class="nav-item">Home</a>
     <a href="<?= BASE_URL ?>/index.php#menu" class="nav-item" data-target="menu">Menu</a>
     <a href="<?= BASE_URL ?>/order track/track_order.php" class="nav-item">Track Order</a>
@@ -265,6 +270,7 @@ $authRedirectUrl = BASE_URL . '/customer_auth.php?redirect=' . urlencode(BASE_UR
         <?php endif; ?>
 
         <form method="POST" class="auth-form <?= $mode !== 'signup' ? 'active' : '' ?>" id="loginForm">
+            <?= csrf_field() ?>
             <input type="hidden" name="action" value="login">
             <input type="hidden" name="redirect" value="<?= htmlspecialchars($redirect) ?>">
             <label class="auth-field">
@@ -281,15 +287,16 @@ $authRedirectUrl = BASE_URL . '/customer_auth.php?redirect=' . urlencode(BASE_UR
         </form>
 
         <form method="POST" class="auth-form <?= $mode === 'signup' ? 'active' : '' ?>" id="signupForm">
+            <?= csrf_field() ?>
             <input type="hidden" name="action" value="signup">
             <input type="hidden" name="redirect" value="<?= htmlspecialchars($redirect) ?>">
             <label class="auth-field">
                 Full Name
-                <input type="text" name="name" placeholder="Enter your Name" required>
+                <input type="text" name="name" maxlength="100" placeholder="Enter your Name" required>
             </label>
             <label class="auth-field">
-                Email Address (Use same email as past orders)
-                <input type="email" name="email" placeholder="name@gmail.com" required>
+                Email Address
+                <input type="email" name="email" maxlength="120" placeholder="name@gmail.com" required>
             </label>
             <label class="auth-field">
                 Create Password
@@ -306,7 +313,7 @@ $authRedirectUrl = BASE_URL . '/customer_auth.php?redirect=' . urlencode(BASE_UR
                 <a href="<?= BASE_URL ?>/admin/login.php" class="role-btn">
                     🏛️ Admin
                 </a>
-                <span class="role-btn" style="color:var(--orange); background:var(--soft-orange);">
+                <span class="role-btn" style="color:#b34200; background:var(--soft-orange);">
                     👤 Customer
                 </span>
             </div>
@@ -369,7 +376,7 @@ $authRedirectUrl = BASE_URL . '/customer_auth.php?redirect=' . urlencode(BASE_UR
                 <span class="footer-step-number">03</span>
                 <p>Collect your order on time</p>
             </div>
-            <a href="#menu" class="footer-order-btn">
+            <a href="<?= BASE_URL ?>/index.php#menu" class="footer-order-btn">
                 Order Now <span aria-hidden="true">↗</span>
             </a>
         </div>
@@ -384,7 +391,7 @@ $authRedirectUrl = BASE_URL . '/customer_auth.php?redirect=' . urlencode(BASE_UR
             <span class="footer-tagline-icon" aria-hidden="true">◇</span>
             Designed for smarter campus dining.
         </p>
-        <a href="#home" class="footer-top" aria-label="Back to top">↑</a>
+        <a href="#top" class="footer-top" aria-label="Back to top">↑</a>
     </div>
 </footer>
 

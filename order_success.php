@@ -1,11 +1,12 @@
 <?php
 require_once 'config.php';
 
-// Grab token from URL query string or session receipt
-$token_code = $_GET['token'] ?? ($_SESSION['order_receipt']['token'] ?? '');
-$total = isset($_GET['total']) ? $_GET['total'] : (isset($_SESSION['order_receipt']['total']) ? $_SESSION['order_receipt']['total'] : 0);
-$original = isset($_GET['original']) ? $_GET['original'] : null;
-$discount = isset($_GET['discount']) ? $_GET['discount'] : 0;
+// The receipt comes only from the session, so a link cannot show a made-up order
+$receipt = $_SESSION['order_receipt'] ?? [];
+$token_code = $receipt['token'] ?? '';
+$total = $receipt['total'] ?? 0;
+$original = $receipt['original'] ?? null;
+$discount = $receipt['discount'] ?? 0;
 ?>
 <!DOCTYPE html>
 <html lang="en">
@@ -83,7 +84,7 @@ $discount = isset($_GET['discount']) ? $_GET['discount'] : 0;
             width: 64px;
             height: 64px;
             background: #fff7ed;
-            color: var(--primary);
+            color: #b34200;
             border-radius: 50%;
             display: flex;
             align-items: center;
@@ -133,7 +134,7 @@ $discount = isset($_GET['discount']) ? $_GET['discount'] : 0;
         .token-code {
             font-size: 1.9rem;
             font-weight: 800;
-            color: var(--primary);
+            color: #b34200;
             letter-spacing: 0.05em;
         }
 
@@ -156,7 +157,7 @@ $discount = isset($_GET['discount']) ? $_GET['discount'] : 0;
         }
 
         .receipt-row.discount-row {
-            color: #16a34a;
+            color: #23723f;
             font-weight: 600;
         }
 
@@ -208,13 +209,13 @@ $discount = isset($_GET['discount']) ? $_GET['discount'] : 0;
         }
 
         .btn-solid {
-            background: var(--primary);
+            background: #c74e00;
             color: #ffffff;
             box-shadow: 0 4px 12px rgba(255, 107, 0, 0.25);
         }
 
         .btn-solid:hover {
-            background: var(--primary-hover);
+            background: #a84200;
             box-shadow: 0 6px 15px rgba(255, 107, 0, 0.35);
         }
 
@@ -228,6 +229,7 @@ $discount = isset($_GET['discount']) ? $_GET['discount'] : 0;
             border: 1px solid #fee2e2;
         }
     </style>
+    <link rel="icon" href="<?= BASE_URL ?>/assets/images/logo.png">
 </head>
 <body class="dashboard-page">
 <div class="success-wrap">
@@ -241,7 +243,7 @@ $discount = isset($_GET['discount']) ? $_GET['discount'] : 0;
             <div class="token-code"><?= htmlspecialchars($token_code, ENT_QUOTES, 'UTF-8') ?></div>
         </div>
     <?php else: ?>
-        <div class="warning-msg">Warning: Token code not detected in session or URL.</div>
+        <div class="warning-msg">No recent order found. Check your account page for your orders.</div>
     <?php endif; ?>
 
     <div class="receipt-card">

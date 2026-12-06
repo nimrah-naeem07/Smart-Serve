@@ -1,7 +1,6 @@
 <?php
 // admin/analytics.php  —  Cafeteria Analytics Dashboard
 require dirname(__DIR__) . '/config.php';
-date_default_timezone_set('Asia/Karachi'); // match local time with MySQL
 if (empty($_SESSION['admin_logged_in'])) { header('Location: ' . BASE_URL . '/admin/login.php'); exit; }
 
 /* ---------- 5. DATE FILTER ---------- */
@@ -13,6 +12,9 @@ function validDate(?string $d): ?string {
 $to   = validDate($_GET['to'] ?? null)   ?? date('Y-m-d');
 $from = validDate($_GET['from'] ?? null) ?? date('Y-m-d', strtotime('-29 days'));
 if ($from > $to) { [$from, $to] = [$to, $from]; }
+// At most one year at a time
+$earliest = (new DateTime($to))->modify('-1 year')->format('Y-m-d');
+if ($from < $earliest) { $from = $earliest; }
 $range = [$from, $to];
 
 /* ---------- 1. KPI CARDS ---------- */
@@ -100,7 +102,7 @@ $activeDays = max(1, (int)((strtotime($to) - strtotime($from)) / 86400) + 1);
     <title>Analytics | Smart Serve</title>
     <link rel="preconnect" href="https://fonts.googleapis.com">
     <link href="https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;600;700;800&display=swap" rel="stylesheet">
-    <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.1/dist/chart.umd.min.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.1/dist/chart.umd.js" integrity="sha384-dug+JxfBvklEQdJ4AYuBBAIScUz0bVN73xpy273gcAwHjb3qI0fXmuYNaNfdyYJG" crossorigin="anonymous"></script>
     <link rel="stylesheet" href="<?= BASE_URL ?>/assets/css/footer.css">
     <style>
         :root { --primary:#ff6b00; --dark:#1a1a1a; --bg-light:#fffcf9; --peach-bg:#fffaf4; --peach-head:#fff2e6; --text:#2d3748; --radius:16px; }
@@ -110,15 +112,15 @@ $activeDays = max(1, (int)((strtotime($to) - strtotime($from)) / 86400) + 1);
         /* Updated Theme Navigation Header */
         .admin-header { background:#fff8f2; padding:18px 36px; display:flex; justify-content:space-between; align-items:center; border-bottom:1px solid rgba(255,107,0,0.15); position:sticky; top:0; z-index:100; box-shadow:0 2px 10px rgba(255,107,0,0.03); }
         .brand { color:var(--dark); text-decoration:none; font-weight:800; display:flex; align-items:center; gap:12px; font-size:1.1rem; }
-        .orange { color:var(--primary); }
+        .orange { color:#b34200; }
         
         /* Back to Admin Button with Theme Hover Effects */
         .btn-secondary { background:#fff1e6; color:#744210; padding:10px 20px; border-radius:50px; font-weight:700; font-size:.85rem; text-decoration:none; display:inline-flex; align-items:center; gap:6px; border:1px solid #fbd38d; transition:all 0.2s ease; }
-        .btn-secondary:hover { background:#ffe8cc; border-color:var(--primary); color:var(--primary); box-shadow:0 4px 12px rgba(255,107,0,0.15); }
+        .btn-secondary:hover { background:#ffe8cc; border-color:var(--primary); color:#b34200; box-shadow:0 4px 12px rgba(255,107,0,0.15); }
 
         .wrap { max-width:1280px; margin:40px auto; padding:0 24px; flex:1; width:100%; }
         .title-row { display:flex; justify-content:space-between; align-items:flex-end; flex-wrap:wrap; gap:20px; margin-bottom:28px; }
-        .eyebrow { font-size:.75rem; font-weight:800; color:var(--primary); letter-spacing:1.5px; text-transform:uppercase; }
+        .eyebrow { font-size:.75rem; font-weight:800; color:#b34200; letter-spacing:1.5px; text-transform:uppercase; }
         h1 { font-size:2.2rem; font-weight:800; margin:5px 0 0; letter-spacing:-.5px; }
 
         /* Date filter */
@@ -126,17 +128,17 @@ $activeDays = max(1, (int)((strtotime($to) - strtotime($from)) / 86400) + 1);
         .filter label { display:block; font-size:.7rem; font-weight:800; color:#744210; text-transform:uppercase; margin-bottom:5px; }
         .filter input[type=date] { padding:10px 12px; border:2px solid #fbd38d66; border-radius:10px; font-family:inherit; font-size:.9rem; background:#fffaf4; }
         .filter input[type=date]:focus { outline:none; border-color:var(--primary); background:#fff; }
-        .btn-primary { background:linear-gradient(135deg,#ff6b00,#ff8e3c); color:#fff; border:none; padding:12px 22px; border-radius:10px; font-weight:800; cursor:pointer; font-family:inherit; box-shadow:0 4px 15px rgba(255,107,0,.3); }
+        .btn-primary { background:linear-gradient(135deg, #b84500 0%, #c74e00 100%); color:#fff; border:none; padding:12px 22px; border-radius:10px; font-weight:800; cursor:pointer; font-family:inherit; box-shadow:0 4px 15px rgba(255,107,0,.3); }
         .quick a { font-size:.75rem; font-weight:700; color:#744210; background:#ffe8cc; padding:8px 12px; border-radius:50px; text-decoration:none; }
         .quick a:hover { background:#fbd38d; }
 
         /* KPI */
         .kpi-grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(230px,1fr)); gap:20px; margin-bottom:30px; }
         .kpi { background:#fff; border:1px solid #fbd38d88; border-radius:var(--radius); padding:24px; position:relative; overflow:hidden; box-shadow:0 4px 15px rgba(255,107,0,0.03); }
-        .kpi::before { content:''; position:absolute; left:0; top:0; width:5px; height:100%; background:var(--primary); }
-        .kpi span { font-size:.78rem; font-weight:800; color:#718096; text-transform:uppercase; letter-spacing:.5px; }
+        .kpi::before { content:''; position:absolute; left:0; top:0; width:5px; height:100%; background:#c74e00; }
+        .kpi span { font-size:.78rem; font-weight:800; color:#5a6779; text-transform:uppercase; letter-spacing:.5px; }
         .kpi strong { display:block; font-size:2rem; font-weight:800; color:var(--dark); margin:8px 0 4px; letter-spacing:-.5px; }
-        .kpi small { font-size:.85rem; color:#a0aec0; }
+        .kpi small { font-size:.85rem; color:#5a6779; }
 
         /* Panels */
         .grid-2 { display:grid; grid-template-columns:repeat(auto-fit,minmax(480px,1fr)); gap:24px; margin-bottom:24px; }
@@ -144,25 +146,26 @@ $activeDays = max(1, (int)((strtotime($to) - strtotime($from)) / 86400) + 1);
         .grid-2 .panel { margin-bottom:0; }
         .panel-head { padding:20px 26px; background:var(--peach-head); border-bottom:1px solid #fbd38d66; }
         .panel-head h2 { margin:0; font-size:1.2rem; font-weight:800; color:#2d3748; }
-        .panel-head p { margin:5px 0 0; font-size:.85rem; color:#718096; }
+        .panel-head p { margin:5px 0 0; font-size:.85rem; color:#5a6779; }
         .panel-body { padding:22px 26px; background:#fff; }
         .chart-box { position:relative; height:300px; }
 
         table { width:100%; border-collapse:collapse; }
         th { background:#fff0d4; padding:13px 20px; font-size:.72rem; font-weight:800; color:#744210; text-transform:uppercase; letter-spacing:1px; text-align:left; }
         td { padding:14px 20px; border-top:1px solid #fbd38d55; font-size:.92rem; background:#fffaf0; }
-        .rank { display:inline-grid; place-items:center; width:28px; height:28px; border-radius:50%; background:var(--primary); color:#fff; font-weight:800; font-size:.8rem; }
+        .rank { display:inline-grid; place-items:center; width:28px; height:28px; border-radius:50%; background:#c74e00; color:#fff; font-weight:800; font-size:.8rem; }
 
-        .empty { text-align:center; padding:40px; color:#718096; font-style:italic; background:#fffaf0; }
+        .empty { text-align:center; padding:40px; color:#5a6779; font-style:italic; background:#fffaf0; }
         .insight { margin-top:14px; font-size:.9rem; font-weight:700; color:#744210; background:#ffe8cc; padding:10px 14px; border-radius:10px; display:inline-block; }
         
         /* Harmonized Warm Peach-Tinted Dark Footer Styling */
         .admin-footer { background: linear-gradient(135deg, #2a1b14 0%, #17100c 100%); color:#e2d9d2; padding:35px 24px; text-align:center; border-top:2px solid #ff6b00; font-size:0.88srem; margin-top:auto; box-shadow: 0 -4px 20px rgba(255,107,0,0.1); }
         .admin-footer p { margin: 0; font-weight: 500; letter-spacing: 0.3px; }
-        .admin-footer span { color:var(--primary); font-weight:800; }
+        .admin-footer span { color:#b34200; font-weight:800; }
 
         @media(max-width:560px){ .grid-2{grid-template-columns:1fr;} .admin-header{padding:14px 18px;} }
     </style>
+    <link rel="icon" href="<?= BASE_URL ?>/assets/images/logo.png">
 </head>
 <body>
 
@@ -178,15 +181,15 @@ $activeDays = max(1, (int)((strtotime($to) - strtotime($from)) / 86400) + 1);
         <div>
             <div class="eyebrow">Cafeteria Analytics</div>
             <h1>Sales <span class="orange">Insights</span></h1>
-            <p style="color:#718096;margin:6px 0 0;font-weight:500;">
+            <p style="color:#5a6779;margin:6px 0 0;font-weight:500;">
                 <?= e(date('d M Y', strtotime($from))) ?> – <?= e(date('d M Y', strtotime($to))) ?> (<?= $activeDays ?> days)
             </p>
         </div>
 
         <!-- 5. Date filter -->
         <form method="get" class="filter">
-            <div><label>From</label><input type="date" name="from" value="<?= e($from) ?>" max="<?= date('Y-m-d') ?>"></div>
-            <div><label>To</label><input type="date" name="to" value="<?= e($to) ?>" max="<?= date('Y-m-d') ?>"></div>
+            <div><label for="dateFrom">From</label><input type="date" id="dateFrom" name="from" value="<?= e($from) ?>" max="<?= date('Y-m-d') ?>"></div>
+            <div><label for="dateTo">To</label><input type="date" id="dateTo" name="to" value="<?= e($to) ?>" max="<?= date('Y-m-d') ?>"></div>
             <button class="btn-primary" type="submit">Apply</button>
             <div class="quick">
                 <a href="?from=<?= date('Y-m-d') ?>&to=<?= date('Y-m-d') ?>">Today</a>
@@ -232,9 +235,9 @@ $activeDays = max(1, (int)((strtotime($to) - strtotime($from)) / 86400) + 1);
                     <div class="empty">No feedback in the selected date range.</div>
                 <?php else: ?>
                     <div style="display:flex;gap:30px;margin-bottom:10px;">
-                        <div><span style="font-size:.75rem;font-weight:800;color:#718096;text-transform:uppercase;">Average rating</span>
-                            <div style="font-size:2rem;font-weight:800;">⭐ <?= number_format($fbAvg, 1) ?> <small style="font-size:1rem;color:#a0aec0;">/ 5</small></div></div>
-                        <div><span style="font-size:.75rem;font-weight:800;color:#718096;text-transform:uppercase;">Total feedback</span>
+                        <div><span style="font-size:.75rem;font-weight:800;color:#5a6779;text-transform:uppercase;">Average rating</span>
+                            <div style="font-size:2rem;font-weight:800;">⭐ <?= number_format($fbAvg, 1) ?> <small style="font-size:1rem;color:#5a6779;">/ 5</small></div></div>
+                        <div><span style="font-size:.75rem;font-weight:800;color:#5a6779;text-transform:uppercase;">Total feedback</span>
                             <div style="font-size:2rem;font-weight:800;"><?= $fbTotal ?></div></div>
                     </div>
                     <div class="chart-box" style="height:220px;"><canvas id="fbChart"></canvas></div>
@@ -315,7 +318,7 @@ $activeDays = max(1, (int)((strtotime($to) - strtotime($from)) / 86400) + 1);
                 <span class="footer-step-number">03</span>
                 <p>Collect your order on time</p>
             </div>
-            <a href="#menu" class="footer-order-btn">
+            <a href="<?= BASE_URL ?>/index.php#menu" class="footer-order-btn">
                 Order Now <span aria-hidden="true">↗</span>
             </a>
         </div>
@@ -330,7 +333,7 @@ $activeDays = max(1, (int)((strtotime($to) - strtotime($from)) / 86400) + 1);
             <span class="footer-tagline-icon" aria-hidden="true">◇</span>
             Designed for smarter campus dining.
         </p>
-        <a href="#home" class="footer-top" aria-label="Back to top">↑</a>
+        <a href="#top" class="footer-top" aria-label="Back to top">↑</a>
     </div>
 </footer>
 

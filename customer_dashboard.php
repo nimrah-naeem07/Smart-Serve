@@ -13,6 +13,30 @@ $stmt = $pdo->prepare("SELECT * FROM customer_rewards WHERE id = ?");
 $stmt->execute([$_SESSION['customer_id']]);
 $customer = $stmt->fetch(PDO::FETCH_ASSOC);
 
+$passwordError = '';
+if ($_SERVER['REQUEST_METHOD'] === 'POST') {
+    csrf_check();
+    $newPassword = (string)($_POST['new_password'] ?? '');
+    if (strlen($newPassword) < 6) {
+        $passwordError = 'The new password must be at least 6 characters.';
+    } elseif (!login_attempt_allowed($pdo, 'customer', $email)) {
+        $passwordError = LOGIN_LOCKED_MESSAGE;
+    } elseif (!password_verify((string)($_POST['current_password'] ?? ''), (string)$customer['password'])) {
+        $passwordError = 'Your current password is not correct.';
+    } else {
+        clear_login_attempts($pdo, 'customer', $email);
+        $pdo->prepare("UPDATE customer_rewards SET password = ?, session_version = session_version + 1 WHERE id = ?")
+            ->execute([password_hash($newPassword, PASSWORD_DEFAULT), $_SESSION['customer_id']]);
+        // Other devices are logged out; this one stays logged in
+        session_regenerate_id(true);
+        $_SESSION['customer_version'] = (int)$customer['session_version'] + 1;
+        $_SESSION['toast_message'] = 'Password changed successfully!';
+        $_SESSION['toast_type'] = 'success';
+        header('Location: customer_dashboard.php');
+        exit;
+    }
+}
+
 $orderStmt = $pdo->prepare("
     SELECT o.*, p.slot_label 
     FROM customer_orders o 
@@ -23,7 +47,10 @@ $orderStmt = $pdo->prepare("
 $orderStmt->execute([$email]);
 $orders = $orderStmt->fetchAll(PDO::FETCH_ASSOC);
 
-$totalSpent = array_sum(array_column($orders, 'total_amount'));
+$orderItems = order_items($pdo, array_column($orders, 'id'));
+
+$activeOrders = array_filter($orders, fn($o) => $o['order_status'] !== 'Cancelled');
+$totalSpent = array_sum(array_column($activeOrders, 'total_amount'));
 $isLoggedIn = isset($_SESSION['customer_id']);
 $customerName = $_SESSION['customer_name'] ?? '';
 $loggedInName = $_SESSION['customer_name'] ?? $_SESSION['user_name'] ?? '';
@@ -91,9 +118,9 @@ $loggedInName = $_SESSION['customer_name'] ?? $_SESSION['user_name'] ?? '';
             transform: translateY(-5px);
             box-shadow: 0 16px 35px rgba(23,23,23,0.06);
         }
-        .p-stat-card span { font-size: 11px; font-weight: 700; color: #858078; text-transform: uppercase; letter-spacing: 1px; }
+        .p-stat-card span { font-size: 11px; font-weight: 700; color: #69655e; text-transform: uppercase; letter-spacing: 1px; }
         .p-stat-card strong { display: block; font: 800 32px 'Manrope', sans-serif; margin: 10px 0 4px; letter-spacing: -1px; }
-        .p-stat-card small { font-size: 11px; color: var(--orange); font-weight: 700; }
+        .p-stat-card small { font-size: 11px; color: #b34200; font-weight: 700; }
 
         .orders-grid { display: grid; gap: 14px; }
         .order-row-card {
@@ -114,7 +141,7 @@ $loggedInName = $_SESSION['customer_name'] ?? $_SESSION['user_name'] ?? '';
         }
         .token-badge {
             background: #171717;
-            color: var(--orange);
+            color:var(--orange);
             font: 800 15px 'Manrope', sans-serif;
             letter-spacing: 1.5px;
             padding: 10px 14px;
@@ -130,7 +157,7 @@ $loggedInName = $_SESSION['customer_name'] ?? $_SESSION['user_name'] ?? '';
             .order-row-card { flex-direction: column; align-items: flex-start; }
         }
         .nav-links a:not(.btn-primary):hover {
-    color: #ff6b00 !important;
+    color: #b34200 !important;
     transform: translateY(-1px);
     transition: color 0.25s ease, transform 0.25s ease;
 }
@@ -150,9 +177,9 @@ $loggedInName = $_SESSION['customer_name'] ?? $_SESSION['user_name'] ?? '';
   <a class="brand" href="<?= BASE_URL ?>/index.php" style="display: flex !important; align-items: center !important; text-decoration: none !important;">
     <img src="<?= BASE_URL ?>/assets/images/logo.png" alt="Smart Serve Logo" style="height: 60px; width: auto;">
   </a>
-  <link rel="icon" href="logo.png">
+  <link rel="icon" href="<?= BASE_URL ?>/assets/images/logo.png">
   <button class="menu-toggle" id="menuToggle" aria-label="Toggle Menu">☰</button>
-  <nav class="nav-links" id="navLinks" style="display: flex !important; align-items: left !important; gap: 28px !important;">
+  <nav class="nav-links" id="navLinks" style="align-items: left !important; gap: 28px !important;">
    <a href="<?= BASE_URL ?>/index.php" class="nav-item">Home</a>
    <a href="<?= BASE_URL ?>/index.php#menu" class="nav-item" data-target="menu">Menu</a>
     <a href="<?= BASE_URL ?>/order track/track_order.php" class="nav-item">Track Order</a>
@@ -206,7 +233,7 @@ if (isset($_SESSION['customer_email'])) {
     <section class="portal-stats">
         <div class="p-stat-card">
             <span>Reward Points</span>
-            <strong style="color:var(--orange);"><?= (int)$customer['rewards_points'] ?> pts</strong>
+            <strong style="color:#b34200;"><?= (int)$customer['rewards_points'] ?> pts</strong>
             <small><?= $customer['rewards_points'] >= 50 ? '✓ Ready to redeem on checkout!' : 'Earn 50 pts to unlock discounts' ?></small>
         </div>
         <div class="p-stat-card">
@@ -225,7 +252,7 @@ if (isset($_SESSION['customer_email'])) {
 
     <?php if (empty($orders)): ?>
         <div class="p-stat-card" style="text-align:center; padding:45px;">
-            <p style="color:#777; margin-bottom:16px;">You haven't placed any orders yet.</p>
+            <p style="color:#666; margin-bottom:16px;">You haven't placed any orders yet.</p>
             <a href="index.php#menu" class="btn btn-primary">Explore Menu</a>
         </div>
     <?php else: ?>
@@ -239,21 +266,35 @@ if (isset($_SESSION['customer_email'])) {
                         <div>
                             <strong style="font-size:14px; display:block;">
                                 Rs. <?= number_format($ord['total_amount']) ?> 
-                                <span style="font-weight:400; color:#888; font-size:12px;">• <?= htmlspecialchars($ord['payment_method']) ?></span>
+                                <span style="font-weight:400; color:#666; font-size:12px;">• <?= htmlspecialchars($ord['payment_method']) ?></span>
                             </strong>
-                            <small style="color:#777; font-size:11px;">
+                            <span style="display:block; font-size:12px; margin:2px 0;"><?= e(implode(', ', $orderItems[(int)$ord['id']] ?? [])) ?></span>
+                            <small style="color:#666; font-size:11px;">
                                 Slot: <?= htmlspecialchars($ord['slot_label'] ?? 'Standard') ?> • <?= date('d M Y, h:i A', strtotime($ord['created_at'])) ?>
                             </small>
                         </div>
                     </div>
                     <div style="display:flex; align-items:center; gap:12px;">
                         <span class="status-pill <?= $statusClass ?>"><?= htmlspecialchars($ord['order_status']) ?></span>
-                        <a href="<?= BASE_URL ?>/order track/track_order.php" style="font-size:11px; font-weight:800; color:var(--orange);">Track →</a>
+                        <a href="<?= BASE_URL ?>/order track/track_order.php?code=<?= urlencode($ord['token_code']) ?>" style="font-size:11px; font-weight:800; color:#b34200;">Track →</a>
                     </div>
                 </div>
             <?php endforeach; ?>
         </div>
     <?php endif; ?>
+
+    <h2 id="password" style="font:800 22px 'Manrope',sans-serif; margin:34px 0 16px;">Change Password</h2>
+    <form method="post" action="customer_dashboard.php#password" class="p-stat-card" style="display:grid; gap:14px; max-width:440px;">
+        <?= csrf_field() ?>
+        <?php if ($passwordError): ?><div class="alert error" style="margin:0;"><?= e($passwordError) ?></div><?php endif; ?>
+        <label style="font-size:12px; font-weight:700;">Current password
+            <input type="password" name="current_password" autocomplete="current-password" required style="width:100%; box-sizing:border-box; margin-top:6px; padding:12px 14px; border:1px solid #e3dfd8; border-radius:12px;">
+        </label>
+        <label style="font-size:12px; font-weight:700;">New password
+            <input type="password" name="new_password" autocomplete="new-password" minlength="6" required style="width:100%; box-sizing:border-box; margin-top:6px; padding:12px 14px; border:1px solid #e3dfd8; border-radius:12px;">
+        </label>
+        <button type="submit" class="btn btn-primary">Change password</button>
+    </form>
 </main>
 <footer class="smart-footer" id="footer">
     <div class="footer-glow footer-glow-top"></div>
@@ -306,7 +347,7 @@ if (isset($_SESSION['customer_email'])) {
                 <span class="footer-step-number">03</span>
                 <p>Collect your order on time</p>
             </div>
-            <a href="#menu" class="footer-order-btn">
+            <a href="<?= BASE_URL ?>/index.php#menu" class="footer-order-btn">
                 Order Now <span aria-hidden="true">↗</span>
             </a>
         </div>
@@ -321,7 +362,7 @@ if (isset($_SESSION['customer_email'])) {
             <span class="footer-tagline-icon" aria-hidden="true">◇</span>
             Designed for smarter campus dining.
         </p>
-        <a href="#home" class="footer-top" aria-label="Back to top">↑</a>
+        <a href="#top" class="footer-top" aria-label="Back to top">↑</a>
     </div>
 </footer>
 <script>

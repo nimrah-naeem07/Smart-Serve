@@ -1,30 +1,18 @@
 <?php
 require __DIR__ . '/config.php';
 
-
-$feedback_success = '';
-$feedback_error = '';
-
-if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['submit_feedback'])) {
-    $fb_name = trim($_POST['fb_name'] ?? '');
-    $fb_rating = (int)($_POST['fb_rating'] ?? 5);
-    $fb_comment = trim($_POST['fb_comment'] ?? '');
-
-    if ($fb_name === '' || $fb_comment === '') {
-        $feedback_error = "Please fill in your name and feedback comment.";
-    } else {
-        $stmt = $pdo->prepare("INSERT INTO feedback (customer_name, rating, comments) VALUES (?, ?, ?)");
-        if ($stmt->execute([$fb_name, $fb_rating, $fb_comment])) {
-            $feedback_success = "Thank you! Your feedback has been posted successfully.";
-        } else {
-            $feedback_error = "Something went wrong. Please try again.";
-        }
-    }
-}
-
 $categories = $pdo->query("SELECT id, name FROM categories ORDER BY name")->fetchAll();
 $items = $pdo->query("SELECT f.*, c.name AS category_name FROM food_items f LEFT JOIN categories c ON c.id=f.category_id WHERE f.is_available=1 ORDER BY f.id DESC")->fetchAll();
-$slots = $pdo->query("SELECT id, slot_label FROM pickup_slots WHERE is_active=1 ORDER BY id")->fetchAll();
+$slots = $pdo->query("SELECT s.id, s.slot_label, s.capacity <= (SELECT COUNT(*) FROM customer_orders o WHERE o.pickup_slot_id = s.id AND o.created_at >= CURDATE() AND o.order_status <> 'Cancelled') AS is_full FROM pickup_slots s WHERE s.is_active=1 ORDER BY s.id")->fetchAll();
+$openSlots = 0;
+foreach ($slots as &$slot) {
+    $slot['closed'] = slot_has_started($slot['slot_label']) ? 'passed' : ($slot['is_full'] ? 'full today' : '');
+    if ($slot['closed'] === '') $openSlots++;
+}
+unset($slot);
+// Set by place_order.php: the saved cart has been ordered
+$clearCart = !empty($_SESSION['clear_cart']);
+unset($_SESSION['clear_cart']);
 $success = $_SESSION['success'] ?? '';
 $error = $_SESSION['error'] ?? '';
 unset($_SESSION['success'], $_SESSION['error']);
@@ -50,7 +38,7 @@ $authRedirectUrl = BASE_URL . '/customer_auth.php?redirect=' . urlencode(BASE_UR
   <a class="brand" href="<?= BASE_URL ?>/index.php">
     <img src="<?= BASE_URL ?>/assets/images/logo.png" alt="Smart Serve Logo" style="height: 60px; width: auto;">
   </a>
-  <link rel="icon" href="logo.png">
+  <link rel="icon" href="<?= BASE_URL ?>/assets/images/logo.png">
   <!-- Hamburger Button Patch -->
   <button class="menu-toggle" id="menuToggle" aria-label="Toggle Menu">☰</button>
  <nav class="nav-links" id="navLinks">
@@ -135,7 +123,7 @@ if (isset($_SESSION['customer_email'])) {
           <?php elseif (!$isLoggedIn): ?>
             <a href="<?= e($authRedirectUrl) ?>" class="add-btn" style="text-decoration:none; display:inline-flex; align-items:center; justify-content:center;">Add <span>+</span></a>
           <?php else: ?>
-            <button class="add-btn" data-id="<?= (int)$item['id'] ?>" data-name="<?= e($item['name']) ?>" data-price="<?= e((string)$item['price']) ?>" data-stock="<?= (int)$item['stock_qty'] ?>">Add <span>+</span></button>
+            <button class="add-btn" data-id="<?= (int)$item['id'] ?>" data-name="<?= e($item['name']) ?>" data-price="<?= e((string)$item['price']) ?>" data-stock="<?= min(MAX_OPEN_ITEMS, (int)$item['stock_qty']) ?>">Add <span>+</span></button>
           <?php endif; ?>
         </div>
       </div>
@@ -256,6 +244,7 @@ if (isset($_SESSION['customer_email'])) {
         <?php endif; ?>
 
         <form action="<?= BASE_URL ?>/place_order.php" method="post" id="orderForm">
+            <?= csrf_field() ?>
             <div id="cartLines" class="cart-lines"></div>
             <div class="cart-total"><span>Total</span><strong id="cartTotal">Rs. 0</strong></div>
             <input type="hidden" name="cart_json" id="cartJson">
@@ -264,29 +253,32 @@ if (isset($_SESSION['customer_email'])) {
                 Ordering as <strong style="color:#171717;"><?= e($customerName) ?></strong> (<?= e($customerEmail) ?>)
             </div>
             
+            <?php if (!$openSlots): ?>
+            <div style="background:#fff0e5; color:#a94308; padding:10px 14px; border-radius:12px; margin-bottom:14px; font-size:12px; font-weight:700;">No pickup times are left today. Please order again tomorrow.</div>
+            <?php endif; ?>
             <div class="form-grid">
                 <label>Pickup time 
                     <select name="pickup_slot_id" required>
                         <option value="">Choose a slot</option>
                         <?php foreach ($slots as $slot): ?>
-                            <option value="<?= $slot['id'] ?>"><?= htmlspecialchars($slot['slot_label']) ?></option>
+                            <option value="<?= $slot['id'] ?>" <?= $slot['closed'] ? 'disabled' : '' ?>><?= htmlspecialchars($slot['slot_label']) ?><?= $slot['closed'] ? ' (' . $slot['closed'] . ')' : '' ?></option>
                         <?php endforeach; ?>
                     </select>
                 </label>
                 <label>Payment method 
                     <select name="payment_method">
                         <option value="Cash">Cash at pickup</option>
-                        <option value="Online">Online payment (Bank / Wallet)</option>
+                        <?php if (DEMO_PAYMENTS): ?><option value="Online">Online payment (Bank / Wallet)</option><?php endif; ?>
                     </select>
                 </label>
             </div>
             
             <label style="display: flex; align-items: center; gap: 8px; margin: 12px 0; font-size: 11px; font-weight: 700;">
-                <input type="checkbox" name="use_rewards" value="1" style="width: 16px; height: 16px;"> Use Reward Points for discount
+                <input type="checkbox" name="use_rewards" value="1" data-discount="<?= REWARD_DISCOUNT ?>" style="width: 16px; height: 16px;"> Use <?= REWARD_POINTS_COST ?> reward points for Rs. <?= REWARD_DISCOUNT ?> off
             </label>
 
             <div id="rewardMsg" style="display:none; background:#fff0e5; color:#a94308; padding:10px 12px; border-radius:10px; font-size:12px; font-weight:700; margin-bottom:10px; width: 100%; box-sizing: border-box;"></div>
-            <button type="submit" class="btn btn-primary submit-order">Place pre-order <span>↗</span></button>
+            <button type="submit" class="btn btn-primary submit-order" <?= $openSlots ? '' : 'disabled' ?>>Place pre-order <span>↗</span></button>
         </form>
     </div>
 </div>
@@ -294,6 +286,8 @@ if (isset($_SESSION['customer_email'])) {
 
 <script>
     window.IS_LOGGED_IN = <?= json_encode($isLoggedIn) ?>;
+    window.CUSTOMER_ID = <?= (int)($_SESSION['customer_id'] ?? 0) ?>;
+    window.CLEAR_CART = <?= json_encode($clearCart) ?>;
     window.CUSTOMER_EMAIL = <?= json_encode($customerEmail) ?>;
     window.AUTH_URL = <?= json_encode($authRedirectUrl) ?>;
 </script>
@@ -302,7 +296,7 @@ if (isset($_SESSION['customer_email'])) {
 
 <?php endif; ?>
 
-<script src="<?= BASE_URL ?>/assets/js/app.js?v=4"></script>
+<script src="<?= BASE_URL ?>/assets/js/app.js?v=7"></script>
 <script>
    window.addEventListener('DOMContentLoaded', () => {
     // Check if the URL specifically requests the modal to open (e.g., after an order action)
