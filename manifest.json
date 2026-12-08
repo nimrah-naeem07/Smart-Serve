@@ -1,0 +1,22 @@
+{
+  "id": "/smart_serve/",
+  "name": "Smart Serve",
+  "short_name": "Smart Serve",
+  "description": "Order campus food ahead and pick it up on your time.",
+  "lang": "en",
+  "start_url": "/smart_serve/index.php",
+  "scope": "/smart_serve/",
+  "display": "standalone",
+  "background_color": "#f7f6f3",
+  "theme_color": "#fff8f2",
+  "categories": ["food"],
+  "icons": [
+    { "src": "/smart_serve/assets/icons/icon-192.png", "sizes": "192x192", "type": "image/png" },
+    { "src": "/smart_serve/assets/icons/icon-512.png", "sizes": "512x512", "type": "image/png" },
+    { "src": "/smart_serve/assets/icons/icon-maskable-512.png", "sizes": "512x512", "type": "image/png", "purpose": "maskable" }
+  ],
+  "shortcuts": [
+    { "name": "Menu", "url": "/smart_serve/index.php#menu" },
+    { "name": "My orders", "url": "/smart_serve/customer_dashboard.php" }
+  ]
+}

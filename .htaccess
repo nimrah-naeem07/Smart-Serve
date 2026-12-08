@@ -7,3 +7,6 @@ RedirectMatch 404 "[~:]|[. ](/|$)"
 RedirectMatch 404 "(?i)/\."
 RedirectMatch 404 "(?i)/(database|tools|includes)(/|$)"
 RedirectMatch 404 "(?i)\.(sql|md|txt|log|ini|bak)(/|$)"
+
+# Some Apache setups hide this header from PHP, and the mobile app logs in with it
+SetEnvIf Authorization "(.*)" HTTP_AUTHORIZATION=$1

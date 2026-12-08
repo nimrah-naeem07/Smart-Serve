@@ -1,5 +1,6 @@
 <?php
 require dirname(__DIR__) . '/config.php';
+require_once dirname(__DIR__) . '/includes/customer_actions.php';
 
 $tracking_code = trim($_GET['code'] ?? ($_POST['tracking_code'] ?? ''));
 $customer_name = trim($_POST['customer_name'] ?? '');
@@ -12,38 +13,13 @@ $customerId = (int)($_SESSION['customer_id'] ?? 0);
 // Order cancellation and inventory restore: only the logged-in owner can cancel
 if ($_SERVER['REQUEST_METHOD'] === 'POST' && ($_POST['action'] ?? '') === 'cancel_order') {
     csrf_check();
-    $order_id = (int)($_POST['order_id'] ?? 0);
-    $cancelled = false;
-
-    if ($customerId) {
-        try {
-            $pdo->beginTransaction();
-
-            // Lock the row so a repeated request cannot restore the stock twice
-            $stmt_check = $pdo->prepare("SELECT order_status, token_code FROM customer_orders WHERE id = ? AND customer_reward_id = ? FOR UPDATE");
-            $stmt_check->execute([$order_id, $customerId]);
-            $current_order = $stmt_check->fetch();
-
-            if ($current_order && $current_order['order_status'] === 'Pending') {
-                $stmt_update = $pdo->prepare("UPDATE customer_orders SET order_status = 'Cancelled' WHERE id = ?");
-                $stmt_update->execute([$order_id]);
-                refund_order($pdo, $order_id, 'Pending');
-                reverse_order_points($pdo, $order_id);
-                restore_order_stock($pdo, $order_id);
-                $cancelled = true;
-            }
-            $pdo->commit();
-        } catch (Throwable $e) {
-            if ($pdo->inTransaction()) $pdo->rollBack();
-            $cancelled = false;
-        }
-    }
-
-    if ($cancelled) {
-        header("Location: track_order.php?code=" . urlencode($current_order['token_code']) . "&msg=cancelled");
+    try {
+        $cancelledToken = cancel_customer_order($pdo, (int)($_POST['order_id'] ?? 0), $customerId);
+        header("Location: track_order.php?code=" . urlencode($cancelledToken) . "&msg=cancelled");
         exit();
+    } catch (CustomerError $e) {
+        $error = $e->getMessage();
     }
-    $error = 'This order could not be cancelled. Log in with the account that placed it; only pending orders can be cancelled.';
 } elseif ($tracking_code !== '' && $customer_name !== '' && $customer_email !== '' && !login_attempt_allowed($pdo, 'track', $customer_email)) {
     $error = LOGIN_LOCKED_MESSAGE;
 } elseif ($tracking_code !== '' && $customer_name !== '' && $customer_email !== '') {
@@ -90,6 +66,7 @@ $authRedirectUrl = BASE_URL . '/customer_auth.php?redirect=' . urlencode(BASE_UR
     <link rel="stylesheet" href="<?= BASE_URL ?>/assets/css/style.css">
     <link rel="stylesheet" href="<?= BASE_URL ?>/assets/css/footer.css">
     <link rel="stylesheet" href="tracking.css">
+<?php include dirname(__DIR__) . '/includes/pwa_head.php'; ?>
 </head>
 <body class="interactive-track-body" style="font-family: 'DM Sans', sans-serif; background-color: #fffcf9; color: #2d3748; margin: 0; min-height: 100vh; display: flex; flex-direction: column; justify-content: space-between;">
 

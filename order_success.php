@@ -230,6 +230,7 @@ $discount = $receipt['discount'] ?? 0;
         }
     </style>
     <link rel="icon" href="<?= BASE_URL ?>/assets/images/logo.png">
+<?php include __DIR__ . '/includes/pwa_head.php'; ?>
 </head>
 <body class="dashboard-page">
 <div class="success-wrap">

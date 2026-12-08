@@ -38,6 +38,15 @@ $pdo->exec("CREATE TABLE IF NOT EXISTS login_attempts (
     INDEX (ip, attempted_at),
     INDEX (attempted_at)
 )");
+$pdo->exec("CREATE TABLE IF NOT EXISTS api_tokens (
+    id INT AUTO_INCREMENT PRIMARY KEY,
+    customer_id INT NOT NULL,
+    token_hash CHAR(64) NOT NULL UNIQUE,
+    session_version INT NOT NULL,
+    expires_at DATETIME NOT NULL,
+    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    FOREIGN KEY (customer_id) REFERENCES customer_rewards(id) ON DELETE CASCADE
+)");
 add_column($pdo, 'admins', 'session_version', 'INT NOT NULL DEFAULT 0');
 add_column($pdo, 'customer_rewards', 'session_version', 'INT NOT NULL DEFAULT 0');
 

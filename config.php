@@ -27,7 +27,8 @@ if (PHP_SAPI !== 'cli') {
     }
 }
 
-if (session_status() === PHP_SESSION_NONE) {
+// The mobile app's API logs in with tokens and never uses sessions
+if (session_status() === PHP_SESSION_NONE && !defined('SMART_SERVE_API')) {
     ini_set('session.use_strict_mode', '1');
     session_set_cookie_params([
         'path' => '/',

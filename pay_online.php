@@ -1,6 +1,7 @@
 <?php
 // Smart Serve - DEMO Payment Gateway (simulated, no real money)
 require_once __DIR__ . '/config.php';
+require_once __DIR__ . '/includes/customer_actions.php';
 
 if (!DEMO_PAYMENTS) {
     http_response_code(503);
@@ -27,8 +28,6 @@ $step  = 'pay';               // pay -> otp -> done
 $pendingKey = 'demo_pay_' . $order['id'];
 if (isset($_SESSION[$pendingKey]) && $canPay) $step = 'otp';
 
-const DEMO_OTP = '123456';
-
 if ($_SERVER['REQUEST_METHOD'] === 'POST' && $canPay) {
     csrf_check();
     $action = $_POST['action'] ?? '';
@@ -47,9 +46,11 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && $canPay) {
             elseif (!preg_match('/^\d{3}$/', $cvv))    { $ok = false; $error = 'CVV must be 3 digits.'; }
             $ref = $ok ? 'Card ending ' . substr($num, -4) : '';   // full card number is never stored
         } else {
-            $mob = preg_replace('/\D/', '', $_POST['mobile'] ?? '');
-            if (!preg_match('/^03\d{9}$/', $mob)) { $ok = false; $error = 'Enter a valid mobile number (03XXXXXXXXX).'; }
-            $ref = $ok ? $method . ' ' . substr($mob, 0, 4) . '*****' . substr($mob, -2) : '';
+            try {
+                $ref = wallet_reference($method, $_POST['mobile'] ?? '');
+            } catch (CustomerError $e) {
+                $ok = false; $error = $e->getMessage();
+            }
         }
         if ($ok) {
             $_SESSION[$pendingKey] = ['method' => $method, 'ref' => $ref];
@@ -64,32 +65,12 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && $canPay) {
         } else {
             $pend = $_SESSION[$pendingKey];
             try {
-                $like = $pend['method'] === 'Card' ? '%' : '%' . substr($pend['method'], 0, 4) . '%';
-                $a = $pdo->prepare("SELECT id FROM payment_accounts WHERE is_active = 1 AND provider_name LIKE ? ORDER BY id LIMIT 1");
-                $a->execute([$like]);
-                $accId = $a->fetchColumn();
-                if (!$accId) $accId = $pdo->query("SELECT id FROM payment_accounts WHERE is_active = 1 ORDER BY id LIMIT 1")->fetchColumn();
-
-                $tid = 'DEMO' . strtoupper(bin2hex(random_bytes(5)));
-                $pdo->beginTransaction();
-                // Check again with the order locked: it may have been paid or cancelled since the page loaded
-                $lock = $pdo->prepare("SELECT payment_method, payment_status, order_status FROM customer_orders WHERE id = ? FOR UPDATE");
-                $lock->execute([(int)$order['id']]);
-                $current = $lock->fetch();
-                if (!$current || $current['payment_method'] !== 'Online' || $current['order_status'] === 'Cancelled'
-                    || !in_array($current['payment_status'], ['Pending', 'Failed'], true)) {
-                    throw new RuntimeException('Order can no longer be paid.');
-                }
-                $pdo->prepare("INSERT INTO payments (order_id, account_id, amount, transaction_ref, proof_path, status, verified_at, verified_by)
-                               VALUES (?,?,?,?,?, 'Verified', NOW(), 'Demo Gateway')")
-                    ->execute([(int)$order['id'], $accId ?: null, $order['total_amount'], $tid, $pend['ref']]);
-                $pdo->prepare("UPDATE customer_orders SET payment_status = 'Paid' WHERE id = ?")->execute([(int)$order['id']]);
-                $pdo->commit();
+                record_demo_payment($pdo, (int)$order['id'], (int)$_SESSION['customer_id'], $pend['method'], $pend['ref']);
                 unset($_SESSION[$pendingKey]);
                 header('Location: ' . BASE_URL . '/pay_online.php?token=' . urlencode($token));
                 exit;
             } catch (Throwable $e) {
-                if ($pdo->inTransaction()) $pdo->rollBack();
+                if (!$e instanceof CustomerError) error_log((string)$e);
                 $error = 'Payment failed. Please refresh the page to see the latest order status.';
             }
         }
@@ -254,7 +235,8 @@ label{display:block;font-size:.78rem;font-weight:800;color:#5e5a54;letter-spacin
 @keyframes s{to{transform:rotate(360deg)}}
 .nav-links a:not(.btn-primary):hover{color:#b34200 !important;transform:translateY(-1px);transition:color .25s ease,transform .25s ease}
 .nav-links a.btn-primary:hover{color:#ffffff !important;opacity:.9;transform:translateY(-1px);transition:opacity .25s ease,transform .25s ease}
-</style></head>
+</style><?php include __DIR__ . '/includes/pwa_head.php'; ?>
+</head>
 <!-- NAVBAR -->
 <header class="site-header" style="background: #fff8f2 !important; border-bottom: 1px solid rgba(0, 0, 0, 0.05) !important; padding: 18px 40px !important; display: flex !important; justify-content: space-between !important; align-items: center !important; position: sticky !important; top: 0 !important; z-index: 1000 !important; box-shadow: 0 2px 10px rgba(0,0,0,0.02) !important;">
   <a class="brand" href="<?= BASE_URL ?>/index.php" style="display: flex !important; align-items: center !important; text-decoration: none !important;">

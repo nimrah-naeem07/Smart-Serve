@@ -1,15 +1,11 @@
 <?php
 require __DIR__ . '/config.php';
+require_once __DIR__ . '/includes/customer_actions.php';
 
 $categories = $pdo->query("SELECT id, name FROM categories ORDER BY name")->fetchAll();
 $items = $pdo->query("SELECT f.*, c.name AS category_name FROM food_items f LEFT JOIN categories c ON c.id=f.category_id WHERE f.is_available=1 ORDER BY f.id DESC")->fetchAll();
-$slots = $pdo->query("SELECT s.id, s.slot_label, s.capacity <= (SELECT COUNT(*) FROM customer_orders o WHERE o.pickup_slot_id = s.id AND o.created_at >= CURDATE() AND o.order_status <> 'Cancelled') AS is_full FROM pickup_slots s WHERE s.is_active=1 ORDER BY s.id")->fetchAll();
-$openSlots = 0;
-foreach ($slots as &$slot) {
-    $slot['closed'] = slot_has_started($slot['slot_label']) ? 'passed' : ($slot['is_full'] ? 'full today' : '');
-    if ($slot['closed'] === '') $openSlots++;
-}
-unset($slot);
+$slots = pickup_slots($pdo);
+$openSlots = count(array_filter($slots, fn($slot) => $slot['closed'] === ''));
 // Set by place_order.php: the saved cart has been ordered
 $clearCart = !empty($_SESSION['clear_cart']);
 unset($_SESSION['clear_cart']);
@@ -32,6 +28,7 @@ $authRedirectUrl = BASE_URL . '/customer_auth.php?redirect=' . urlencode(BASE_UR
 <link href="https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;600;700&family=Manrope:wght@400;500;600;700;800&display=swap" rel="stylesheet">
 <link rel="stylesheet" href="<?= BASE_URL ?>/assets/css/style.css">
 <link rel="stylesheet" href="<?= BASE_URL ?>/assets/css/footer.css">
+<?php include __DIR__ . '/includes/pwa_head.php'; ?>
 </head>
 <body>
 <header class="site-header">

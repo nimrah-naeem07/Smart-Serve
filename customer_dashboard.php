@@ -1,5 +1,6 @@
 <?php
 require_once __DIR__ . '/config.php';
+require_once __DIR__ . '/includes/customer_actions.php';
 
 
 if (!isset($_SESSION['customer_id'])) {
@@ -16,24 +17,17 @@ $customer = $stmt->fetch(PDO::FETCH_ASSOC);
 $passwordError = '';
 if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     csrf_check();
-    $newPassword = (string)($_POST['new_password'] ?? '');
-    if (strlen($newPassword) < 6) {
-        $passwordError = 'The new password must be at least 6 characters.';
-    } elseif (!login_attempt_allowed($pdo, 'customer', $email)) {
-        $passwordError = LOGIN_LOCKED_MESSAGE;
-    } elseif (!password_verify((string)($_POST['current_password'] ?? ''), (string)$customer['password'])) {
-        $passwordError = 'Your current password is not correct.';
-    } else {
-        clear_login_attempts($pdo, 'customer', $email);
-        $pdo->prepare("UPDATE customer_rewards SET password = ?, session_version = session_version + 1 WHERE id = ?")
-            ->execute([password_hash($newPassword, PASSWORD_DEFAULT), $_SESSION['customer_id']]);
+    try {
+        $version = change_customer_password($pdo, $customer, (string)($_POST['current_password'] ?? ''), (string)($_POST['new_password'] ?? ''));
         // Other devices are logged out; this one stays logged in
         session_regenerate_id(true);
-        $_SESSION['customer_version'] = (int)$customer['session_version'] + 1;
+        $_SESSION['customer_version'] = $version;
         $_SESSION['toast_message'] = 'Password changed successfully!';
         $_SESSION['toast_type'] = 'success';
         header('Location: customer_dashboard.php');
         exit;
+    } catch (CustomerError $e) {
+        $passwordError = $e->getMessage();
     }
 }
 
@@ -170,6 +164,7 @@ $loggedInName = $_SESSION['customer_name'] ?? $_SESSION['user_name'] ?? '';
     transition: opacity 0.25s ease, transform 0.25s ease;
 }
     </style>
+<?php include __DIR__ . '/includes/pwa_head.php'; ?>
 </head>
 <body>
 

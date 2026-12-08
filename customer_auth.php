@@ -1,5 +1,6 @@
 <?php
 require_once __DIR__ . '/config.php';
+require_once __DIR__ . '/includes/customer_actions.php';
 
 $loggedInName = $_SESSION['customer_name'] ?? $_SESSION['user_name'] ?? '';
 
@@ -22,60 +23,21 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     $email = trim($_POST['email'] ?? '');
     $password = $_POST['password'] ?? '';
 
-    if ($mode === 'signup') {
-        $name = trim($_POST['name'] ?? '');
-        if (!$name || !filter_var($email, FILTER_VALIDATE_EMAIL) || strlen($password) < 6) {
-            $error = 'Please enter your name, valid email, and a password (min 6 chars).';
-        } elseif (mb_strlen($name) > 100 || mb_strlen($email) > 120) {
-            $error = 'Please use a name of up to 100 characters and an email of up to 120.';
-        } elseif (!login_attempt_allowed($pdo, 'signup', $email)) {
-            $error = 'Too many sign-up attempts. Please wait ' . LOGIN_WINDOW_MINUTES . ' minutes and try again.';
-        } else {
-            $stmt = $pdo->prepare("SELECT id, password FROM customer_rewards WHERE email = ?");
-            $stmt->execute([$email]);
-            $existing = $stmt->fetch(PDO::FETCH_ASSOC);
-
-            $hashed = password_hash($password, PASSWORD_DEFAULT);
-
-            if ($existing) {
-                // Never let a sign-up take over an existing account, even one without a password
-                $error = 'An account with this email already exists. Please log in, or ask cafeteria staff to reset your password.';
-            } else {
-                $ins = $pdo->prepare("INSERT INTO customer_rewards (customer_name, email, password, rewards_points) VALUES (?, ?, ?, 10)");
-                $ins->execute([$name, $email, $hashed]);
-                $newCustomerId = $pdo->lastInsertId();
-                session_regenerate_id(true);
-                $_SESSION['customer_id'] = $newCustomerId;
-                $_SESSION['customer_version'] = 0;
-                $_SESSION['customer_name'] = $name;
-                $_SESSION['customer_email'] = $email;
-               $_SESSION['toast_message'] = 'Account created successfully!';
-            $_SESSION['toast_type'] = 'success';
-                header('Location: ' . $redirect);
-                exit;
-            }
-        }
-    } elseif ($mode === 'login' && !login_attempt_allowed($pdo, 'customer', $email)) {
-        $error = LOGIN_LOCKED_MESSAGE;
-    } elseif ($mode === 'login') {
-        $stmt = $pdo->prepare("SELECT * FROM customer_rewards WHERE email = ?");
-        $stmt->execute([$email]);
-        $user = $stmt->fetch(PDO::FETCH_ASSOC);
-
-        if ($user && !empty($user['password']) && password_verify($password, $user['password'])) {
-            clear_login_attempts($pdo, 'customer', $email);
-            session_regenerate_id(true);
-            $_SESSION['customer_id'] = $user['id'];
-            $_SESSION['customer_version'] = (int)$user['session_version'];
-            $_SESSION['customer_name'] = $user['customer_name'];
-            $_SESSION['customer_email'] = $user['email'];
-            $_SESSION['toast_message'] = 'Logged in successfully!';
-            $_SESSION['toast_type'] = 'success';
-            header('Location: ' . $redirect);
-            exit;
-        } else {
-            $error = 'Invalid email or password. If you cannot get in, ask cafeteria staff to reset your password.';
-        }
+    try {
+        $user = $mode === 'signup'
+            ? customer_signup($pdo, trim($_POST['name'] ?? ''), $email, $password)
+            : customer_login($pdo, $email, $password);
+        session_regenerate_id(true);
+        $_SESSION['customer_id'] = $user['id'];
+        $_SESSION['customer_version'] = (int)$user['session_version'];
+        $_SESSION['customer_name'] = $user['customer_name'];
+        $_SESSION['customer_email'] = $user['email'];
+        $_SESSION['toast_message'] = $mode === 'signup' ? 'Account created successfully!' : 'Logged in successfully!';
+        $_SESSION['toast_type'] = 'success';
+        header('Location: ' . $redirect);
+        exit;
+    } catch (CustomerError $e) {
+        $error = $e->getMessage();
     }
 }
 
@@ -228,6 +190,7 @@ $authRedirectUrl = BASE_URL . '/customer_auth.php?redirect=' . urlencode(BASE_UR
 }
         
     </style>
+<?php include __DIR__ . '/includes/pwa_head.php'; ?>
 </head>
 <!-- NAVBAR -->
 <header class="site-header" style="background: #fff8f2 !important; border-bottom: 1px solid rgba(0, 0, 0, 0.05) !important; padding: 18px 40px !important; display: flex !important; justify-content: space-between !important; align-items: center !important; position: sticky !important; top: 0 !important; z-index: 1000 !important; box-shadow: 0 2px 10px rgba(0,0,0,0.02) !important;">

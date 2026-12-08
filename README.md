@@ -9,6 +9,7 @@ A campus cafeteria pre-ordering system built with PHP and MySQL. Students order 
 - [Features](#features)
 - [Tech stack](#tech-stack)
 - [Getting started](#getting-started)
+- [Using it on a phone](#using-it-on-a-phone)
 - [Upgrading an existing database](#upgrading-an-existing-database)
 - [How ordering works](#how-ordering-works)
 - [Configuration](#configuration)
@@ -27,6 +28,7 @@ A campus cafeteria pre-ordering system built with PHP and MySQL. Students order 
 - Cancel an order while it is still pending
 - Earn reward points and spend them on a discount
 - Review completed orders
+- Install the website as an app on a phone, or use the separate mobile app
 
 **Staff**
 
@@ -116,6 +118,21 @@ Press `Ctrl+C` to stop the site, and run `brew services stop mysql` to stop MySQ
 
 Online payment is off under Apache by default. To turn on the simulation for a demo, add `SetEnv SMART_SERVE_DEMO_PAYMENTS 1` to the Apache configuration and restart Apache.
 
+## Using it on a phone
+
+**Install the website as an app (PWA).** Phones only allow the full version of this over HTTPS, so host the site first. Then:
+
+- **Android (Chrome):** open the site, then choose **Install app** or **Add to Home screen** from the menu.
+- **iPhone (Safari):** tap **Share**, then **Add to Home Screen**.
+
+On the computer running the site, Chrome can also install it from `localhost`. Ordering needs a connection. Without one, the app shows an offline page, and personal pages are never stored on the device.
+
+If you change `BASE_URL`, also change the paths in `manifest.json` and `offline.html`.
+
+**Mobile app (React Native).** The Android and iPhone app is a separate project, `Smart-Serve-App`, with its own README. It uses the JSON API in `api/index.php`, and customers log in with the same account as on the website. After updating the website files, run `php tools/upgrade_database.php` once, because the app needs the `api_tokens` table.
+
+The website and the API share their rules for orders, points, payments and accounts in `includes/customer_actions.php`. Make changes there so both stay the same.
+
 ## Upgrading an existing database
 
 Back up the database first, then run the upgrade. It is safe to run more than once.
@@ -176,11 +193,14 @@ smart_serve/
 ├── customer_dashboard.php   Customer account and order history
 ├── feedback.php             Reviews
 ├── config.php               Settings and shared functions
+├── manifest.json, sw.js     Installable website (PWA)
+├── offline.html             Shown when there is no connection
 ├── admin/                   Dashboard, analytics and payments
+├── api/                     JSON API for the mobile app
 ├── order track/             Order tracking
 ├── assets/                  Styles, scripts, images and uploaded photos
 ├── database/                Database setup file
-├── includes/                Shared page parts
+├── includes/                Shared customer rules and page parts
 └── tools/                   Admin setup, database upgrade and local router
 ```
 
@@ -191,6 +211,7 @@ smart_serve/
 - Forms that change data are protected against forged requests (CSRF).
 - Customers can only manage their own orders and reviews.
 - Prices, stock, points and slot capacity are checked on the server, including when several orders arrive at once.
+- The mobile app logs in with a random token that expires after 60 days. Only a hash of it is stored, and changing the password ends every other login.
 - Uploaded photos are checked by their contents, not just their file name.
 - `.htaccess` (Apache) and `tools/router.php` (PHP's built-in server) block private files. Other servers, such as nginx, need their own rules for `.git`, `database`, `tools` and `includes`.
 

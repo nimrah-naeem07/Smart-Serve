@@ -1,21 +1,12 @@
 <?php
 require_once __DIR__ . '/config.php';
+require_once __DIR__ . '/includes/customer_actions.php';
 
 // Check if customer is logged in via session
 $customerId = (int)($_SESSION['customer_id'] ?? 0);
 $isLoggedIn = $customerId > 0;
 $loggedInName = $_SESSION['customer_name'] ?? $_SESSION['user_name'] ?? '';
 $loggedInEmail = $_SESSION['customer_email'] ?? $_SESSION['user_email'] ?? '';
-
-// Only completed orders can be reviewed, once each
-function reviewable_orders(PDO $pdo, int $customerId): array {
-    $st = $pdo->prepare("SELECT o.id, o.token_code, o.created_at FROM customer_orders o
-                         WHERE o.customer_reward_id = ? AND o.order_status = 'Completed'
-                           AND NOT EXISTS (SELECT 1 FROM feedback f WHERE f.order_id = o.id)
-                         ORDER BY o.id DESC LIMIT 50");
-    $st->execute([$customerId]);
-    return $st->fetchAll();
-}
 
 $submittedSuccess = false;
 $serverError = '';
@@ -61,29 +52,13 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && !isset($_POST['action'])) {
         csrf_check();
         // The name always comes from the account, never from the form
         $customerName = $loggedInName !== '' ? $loggedInName : 'Verified Student';
-        $category = $_POST['category'] ?? '';
-        $orderId = (int)($_POST['order_id'] ?? 0);
-        $rating = (int)($_POST['rating'] ?? 0);
-        $rawComments = trim($_POST['comments'] ?? '');
-
-        if (!in_array($orderId, array_map('intval', array_column(reviewable_orders($pdo, $customerId), 'id')), true)) {
-            $serverError = 'Please choose a completed order that you have not reviewed yet.';
-        } elseif (!in_array($category, ['Food Quality', 'Order Speed', 'Cleanliness', 'Staff Behavior', 'App Portal'], true)) {
-            $serverError = 'Please choose what your feedback is about.';
-        } elseif ($rating < 1 || $rating > 5) {
-            $serverError = 'Please select a star rating between 1 and 5.';
-        } elseif ($rawComments === '') {
-            $serverError = 'Please enter your detailed feedback.';
-        } else {
-            $finalComment = "[$category] " . mb_substr($rawComments, 0, 300);
-
-            try {
-                $stmt = $pdo->prepare("INSERT INTO feedback (customer_id, order_id, customer_name, rating, comments, likes, dislikes) VALUES (?, ?, ?, ?, ?, 0, 0)");
-                $stmt->execute([$customerId, $orderId, $customerName, $rating, $finalComment]);
-                $submittedSuccess = true;
-            } catch (PDOException $e) {
-                $serverError = 'Could not save feedback. Please try again.';
-            }
+        try {
+            save_review($pdo, $customerId, $customerName, (int)($_POST['order_id'] ?? 0), $_POST['category'] ?? '', (int)($_POST['rating'] ?? 0), trim($_POST['comments'] ?? ''));
+            $submittedSuccess = true;
+        } catch (CustomerError $e) {
+            $serverError = $e->getMessage();
+        } catch (PDOException $e) {
+            $serverError = 'Could not save feedback. Please try again.';
         }
     }
 }
@@ -289,6 +264,7 @@ try {
         .delete-option-btn { background: none; border: 0; width: 100%; text-align: left; padding: 8px 12px; font-size: 12px; font-weight: 700; color: #b34200; border-radius: 6px; cursor: pointer; display: flex; align-items: center; gap: 6px; }
         .delete-option-btn:hover { background: #fef2f2; }
     </style>
+<?php include __DIR__ . '/includes/pwa_head.php'; ?>
 </head>
 <body class="fb-page">
 
